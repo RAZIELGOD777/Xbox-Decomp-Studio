@@ -18,13 +18,24 @@ It is written in Rust with egui.
      (`NtCreateFile`, `KeSetEvent`, …).
   3. Runs Ghidra headless and exports every function as C and as assembly.
   4. Compiles each function as 32-bit C with GCC, to show how much already builds.
-- **Code**: a searchable function list, with syntax-highlighted C and assembly views.
-- **Build**: the compile report, plus a list of the functions that don't compile yet and their errors.
+- **Code**: a searchable function list, with syntax-highlighted C and assembly views, each function's
+  details, Save .c, and your own notes per function (saved in the project).
+- **Build**: three tabs, one per language:
+  - **C**: every function compiled as 32-bit C with GCC (for Corvette, 96% of functions compile);
+  - **C++**: a C++ project with CMake (`export/cpp`), built with g++ (86%);
+  - **Rust**: the C is checked with clang and translated by [c2rust](https://github.com/immunant/c2rust)
+    into a Cargo project (`export/rust`). Files rustc rejects are set aside until the crate compiles on stable Rust.
+  Each tab lists the functions that don't build yet, with their errors.
+- **Disc Files**: every file on the disc or in the game folder; extract all of them or a selection.
+- **Hex Inspector**: the XBE byte by byte; jump to any section, file offset or memory address.
+- **Strings & Symbols**: everything Ghidra found, searchable; click a symbol to open its code.
+- **Ghidra Pipeline**: the steps of a run, the current one highlighted, and the full log.
 
 ## Requirements
 
 - Ghidra 11 or later (set its folder in Settings; it is detected automatically when possible)
-- GCC with 32-bit support (`gcc -m32`, for the Build step)
+- GCC with 32-bit support (`gcc -m32`, `g++ -m32`) for the Build step
+- For Rust: clang, c2rust (`cargo install --git https://github.com/immunant/c2rust c2rust`) and Rust stable
 
 ## Command line
 
@@ -32,7 +43,7 @@ It is written in Rust with egui.
 xbox-studio --info <game folder | .iso | .xbe>
 xbox-studio --to-pe <game> out.exe
 xbox-studio --decompile <game> [project dir]
-xbox-studio --build <project dir>
+xbox-studio --build <project dir> [c|cpp|rust]
 ```
 
 ## Build

@@ -71,8 +71,11 @@ impl Lang {
         match self { Lang::C => "C", Lang::Cpp => "C++", Lang::RustC => "C for Rust" }
     }
     fn ext(self) -> &'static str { if self == Lang::Cpp { "cpp" } else { "c" } }
-    /// C for Rust is C23: `f(...)` (any arguments) is only valid C from C23 on
-    fn std(self) -> &'static str { match self { Lang::Cpp => "-std=gnu++20", Lang::RustC => "-std=gnu2x", Lang::C => "-std=gnu17" } }
+    fn std(self) -> &'static str { if self == Lang::Cpp { "-std=gnu++20" } else { "-std=gnu17" } }
+    /// what a function nobody declared takes: C++ needs `...`; C (and c2rust) take K&R `()`
+    fn any_args(self) -> &'static str { if self == Lang::Cpp { "..." } else { "" } }
+    /// file names: Rust modules cannot start with a digit
+    pub fn file_prefix(self) -> &'static str { if self == Lang::RustC { "fn_" } else { "" } }
     fn compiler(self) -> Option<String> {
         let list: &[&str] = match self { Lang::C => &["gcc", "clang", "cc"], Lang::Cpp => &["g++", "clang++"], Lang::RustC => &["clang"] };
         list.iter().find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)).map(|c| c.to_string())
@@ -167,7 +170,7 @@ pub fn ghidra_h() -> String {
         "typedef uint64_t uint6; typedef int64_t int6; typedef uint64_t uint7; typedef int64_t int7;".into(),
         "typedef struct { uint64_t lo, hi; } int16; typedef struct { uint64_t lo, hi; } uint16;   /* no __int128 in 32-bit */".into(),
         "typedef long double float10; typedef uint16_t wchar16; typedef uint32_t wchar32;".into(),
-        "typedef uint64_t code(); typedef void *pointer; typedef void *pointer32; typedef uint64_t pointer64;".into(),
+        "#ifdef __cplusplus\ntypedef uint64_t code(...);\n#else\ntypedef uint64_t code();\n#endif\ntypedef void *pointer; typedef void *pointer32; typedef uint64_t pointer64;".into(),
         "void halt_baddata(void); void halt_unimplemented(void);".into(),
         "/* 32-bit x86 calling conventions as Ghidra writes them (MSVC names, GCC attributes) */".into(),
         "#define __cdecl __attribute__((cdecl))".into(),
@@ -287,6 +290,12 @@ fn compiles(cc: &str, dir: &Path, header: &str, lang: Lang) -> Result<(), String
 const C_WORDS: &[&str] = &["void", "char", "short", "int", "long", "float", "double", "struct", "union", "enum",
     "bool", "typedef", "inline", "__attribute__", "__cdecl", "__stdcall", "__fastcall", "__thiscall", "undefined", "undefined1",
     "undefined2", "undefined4", "undefined8", "byte", "word", "dword", "uint", "ushort", "uchar", "ulong", "code", "pointer"];
+
+/// Ghidra declared the function void (before fix_signature made that undefined4)
+fn returns_void(text: &str) -> bool {
+    text.lines().map(|l| l.trim()).find(|l| !l.is_empty() && !l.starts_with("/*") && !l.starts_with("//"))
+        .map(|l| l.starts_with("void ") && !l.starts_with("void *") && !l.starts_with("void*")).unwrap_or(false)
+}
 
 fn compiles_once(cc: &str, dir: &Path, header: &str, lang: Lang) -> Result<(), String> {
     let probe = dir.join(format!("probe.{}", lang.ext()));
@@ -422,7 +431,16 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
     for d in [&inc, &obj, &errs] {
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    fs::write(inc.join("ghidra.h"), ghidra_h()).map_err(|e| e.to_string())?;
+    let mut gh = ghidra_h();
+    if lang == Lang::RustC {
+        // c2rust cannot read functions with a calling-convention attribute; for translating, it does not matter
+        for cc in ["cdecl", "stdcall", "fastcall", "thiscall"] {
+            gh = gh.replace(&format!("#define __{} __attribute__(({}))", cc, cc), &format!("#define __{}", cc));
+        }
+        // Rust has no 80-bit float: c2rust would need the f128 crate
+        gh = gh.replace("typedef long double float10;", "typedef double float10;");
+    }
+    fs::write(inc.join("ghidra.h"), gh).map_err(|e| e.to_string())?;
     fs::write(inc.join("opaque.h"), "#pragma once\n").map_err(|e| e.to_string())?;
 
     // the program's data types, if they compile on their own
@@ -531,11 +549,17 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
         }
         let sig = own_sig.get(&f.name).cloned().unwrap_or_else(|| f.decomp_sig.clone());
         if sig.is_empty() || !sig.contains(&f.name) {
-            h.push(format!("undefined8 {}({});", f.name, if strict { "..." } else { "" }));
+            h.push(format!("undefined8 {}({});", f.name, lang.any_args()));
+        } else if cxx {
+            // the return type and calling convention as declared, any arguments
+            let s = cpp_safe(sig.trim_end_matches(';'));
+            match s.find(&format!("{}(", f.name)).or_else(|| s.find(&format!("{} (", f.name))) {
+                Some(k) => h.push(format!("{}{}(...);", &s[..k], f.name)),
+                None => h.push(format!("{};", s)),
+            }
         } else if strict {
-            // full prototypes: C++ needs them, and c2rust needs them to type the calls
-            let s = sig.trim_end_matches(';');
-            h.push(format!("{};", if cxx { cpp_safe(s) } else { s.to_string() }));
+            // full prototypes: c2rust needs them to type the calls
+            h.push(format!("{};", sig.trim_end_matches(';')));
         } else {
             h.push(format!("{};", loose_prototype(sig.trim_end_matches(';'))));
         }
@@ -550,7 +574,7 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
     }
     for n in &externals {
         if !seen.contains(n) && !typenames.contains(n) {
-            h.push(format!("undefined8 {}({});", n, if strict { "..." } else { "" }));
+            h.push(format!("undefined8 {}({});", n, lang.any_args()));
         }
     }
     if cxx {
@@ -581,8 +605,26 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
     let jobs: Vec<(String, String, String)> = texts
         .iter()
         .map(|(i, t)| {
-            let code = fix_function(t, &declared);
-            (units[*i].name.clone(), units[*i].c_file.clone(), if cxx { cpp_safe(&code) } else { code })
+            let mut code = fix_function(t, &declared);
+            let name = &units[*i].name;
+            if lang == Lang::RustC && returns_void(t) {
+                // it now returns EAX (undefined4): Rust needs a value on every way out, C did not
+                code = code.replace("return;", "return 0;");
+                if let Some(k) = code.rfind('}') { code.insert_str(k, "  return 0;\n"); }
+            }
+            let file = if cxx && ident.is_match(name) {
+                // game.h declares every function as taking any arguments (C++ has no loose prototypes);
+                // here that declaration is renamed away so the real one, with C linkage, can be defined
+                let code = cpp_safe(&code);
+                let at = code.lines().position(|l| !l.trim().is_empty() && !l.trim_start().starts_with("/*") && !l.trim_start().starts_with("//")).unwrap_or(0);
+                let body: Vec<String> = code.lines().enumerate().map(|(k, l)| if k == at { format!("extern \"C\" {}", l) } else { l.to_string() }).collect();
+                format!("#define {n} {n}__decl\n#include \"game.h\"\n#undef {n}\n\n{}\n", body.join("\n"), n = name)
+            } else if cxx {
+                format!("#include \"game.h\"\n\n{}", cpp_safe(&code))
+            } else {
+                format!("#include \"game.h\"\n\n{}", code)
+            };
+            (name.clone(), units[*i].c_file.clone(), file)
         })
         .collect();
     let total = jobs.len();
@@ -604,9 +646,9 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
                 break;
             }
             let (name, c_file, code) = &jobs[i];
-            let stem = c_file.trim_end_matches(".c");
+            let stem = format!("{}{}", lang.file_prefix(), c_file.trim_end_matches(".c"));
             let cpath = src.join(format!("{}.{}", stem, lang.ext()));
-            let _ = fs::write(&cpath, format!("#include \"game.h\"\n\n{}", code));
+            let _ = fs::write(&cpath, code);
             let out = Command::new(&cc)
                 // Ghidra's C converts freely between integers and pointers: allowed, as C was before GCC 14
                 .args(lang.lenient(&cc))

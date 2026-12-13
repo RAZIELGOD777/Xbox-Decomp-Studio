@@ -649,7 +649,7 @@ impl App {
                                     self.page = Page::Build;
                                 }
                                 let rust_ok = crate::rust::c2rust().is_some();
-                                if ui.add_enabled(!self.busy() && rust_ok, ghost_button("🦀  Rust")).on_hover_text(if rust_ok { "Translate the C to Rust with c2rust (export/rust)" } else { "c2rust is not installed" }).clicked() {
+                                if ui.add_enabled(!self.busy() && rust_ok, ghost_button("➕  Rust")).on_hover_text(if rust_ok { "Translate the C to Rust with c2rust (export/rust)" } else { "c2rust is not installed" }).clicked() {
                                     if self.project.as_ref().map(|p| p.dir != dir).unwrap_or(true) { self.open_project(&dir); }
                                     self.start_build_lang(Lang::RustC);
                                     self.page = Page::Build;
@@ -868,7 +868,7 @@ impl App {
         header(ui, "Build", &format!("{}: compile every decompiled function as 32-bit C or C++, or translate it to Rust", title));
         // one tab per language, each with its own report
         ui.horizontal(|ui| {
-            for (l, label) in [(Lang::C, "C"), (Lang::Cpp, "C++"), (Lang::RustC, "🦀 Rust")] {
+            for (l, label) in [(Lang::C, "C"), (Lang::Cpp, "C++"), (Lang::RustC, "Rust")] {
                 let on = self.lang == l;
                 let have = BuildReport::load_lang(&dir, l).is_some();
                 let b = egui::Button::new(bold(format!("{}{}", label, if have { "  ✔" } else { "" }), 15.0).color(if on { Color32::BLACK } else { TEXT }))
@@ -883,7 +883,7 @@ impl App {
         ui.horizontal(|ui| {
             let running = self.build_rx.is_some();
             let label = match (lang, rep.is_some()) {
-                (Lang::RustC, false) => "🦀  Translate to Rust", (Lang::RustC, true) => "🦀  Translate again",
+                (Lang::RustC, false) => "⚙  Translate to Rust", (Lang::RustC, true) => "⚙  Translate again",
                 (Lang::Cpp, false) => "🔨  Build as C++", (Lang::Cpp, true) => "🔨  Build C++ again",
                 (_, false) => "🔨  Build", (_, true) => "🔨  Build again",
             };
@@ -923,7 +923,7 @@ impl App {
             ui.add_space(6.0);
         }
         ui.horizontal(|ui| {
-            stat(ui, if lang == Lang::RustC { "ready for c2rust" } else { "compile" }, &format!("{}%", r.ok * 100 / r.total.max(1)), GREEN);
+            stat(ui, if lang == Lang::RustC { "now Rust" } else { "compile" }, &format!("{}%", r.ok * 100 / r.total.max(1)), GREEN);
             stat(ui, "functions OK", &r.ok.to_string(), LIME);
             stat(ui, "fail", &r.failed.len().to_string(), if r.failed.is_empty() { GREEN } else { AMBER });
             stat(ui, "not decompiled", &r.not_decompiled.to_string(), TEXT_DIM);

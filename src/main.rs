@@ -3,6 +3,7 @@ mod config;
 mod ghidra;
 mod kernel;
 mod project;
+mod rust;
 mod syntax;
 mod ui;
 mod xbe;
@@ -60,11 +61,19 @@ fn main() -> eframe::Result<()> {
             Err(e) => { eprintln!("{}", e); std::process::exit(1) }
         }
     }
-    // --build <project dir>: compile the decompiled C (the Build page without the window)
-    if let Some((_, dir)) = arg_after(&args, "--build") {
+    // --build <project dir> [c|cpp|rust]: compile the decompiled code (the Build page without the window)
+    if let Some((i, dir)) = arg_after(&args, "--build") {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { for ev in rx { if let builder::BuildEvent::Log(m) = ev { println!("{}", m) } } });
-        match builder::build(&dir, &tx, Arc::new(AtomicBool::new(false))) {
+        let lang = args.get(i + 2).map(|s| s.as_str()).unwrap_or("c");
+        if lang == "rust" {
+            match rust::to_rust(&dir, &tx, Arc::new(AtomicBool::new(false))) {
+                Ok(r) => { println!("{} of {} functions translated; {} Rust files in {}", r.translated, r.total, r.rs_files, r.dir.display()); std::process::exit(0) }
+                Err(e) => { eprintln!("{}", e); std::process::exit(1) }
+            }
+        }
+        let lang = if lang == "cpp" || lang == "c++" { builder::Lang::Cpp } else { builder::Lang::C };
+        match builder::build_lang(&dir, lang, &tx, Arc::new(AtomicBool::new(false))) {
             Ok(r) => {
                 println!("{} of {} functions compile; {} failed; {:.0} s", r.ok, r.total, r.failed.len(), r.seconds);
                 std::process::exit(0)

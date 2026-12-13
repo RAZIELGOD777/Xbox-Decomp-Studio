@@ -45,8 +45,60 @@ pub struct BuildReport {
 
 impl BuildReport {
     pub fn load(project_dir: &Path) -> Option<BuildReport> {
-        serde_json::from_str(&fs::read_to_string(project_dir.join("build").join("report.json")).ok()?).ok()
+        Self::load_lang(project_dir, Lang::C)
     }
+    pub fn load_lang(project_dir: &Path, lang: Lang) -> Option<BuildReport> {
+        serde_json::from_str(&fs::read_to_string(project_dir.join(lang.folder()).join("report.json")).ok()?).ok()
+    }
+}
+
+/// What the decompiled code is built as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    /// C as Ghidra wrote it (loose prototypes), with gcc
+    C,
+    /// C++: every function fully prototyped, extern "C", C++ keywords renamed, with g++
+    Cpp,
+    /// C with full prototypes checked by clang: what c2rust translates to Rust
+    RustC,
+}
+
+impl Lang {
+    pub fn folder(self) -> &'static str {
+        match self { Lang::C => "build", Lang::Cpp => "export/cpp", Lang::RustC => "export/rust-c" }
+    }
+    pub fn name(self) -> &'static str {
+        match self { Lang::C => "C", Lang::Cpp => "C++", Lang::RustC => "C for Rust" }
+    }
+    fn ext(self) -> &'static str { if self == Lang::Cpp { "cpp" } else { "c" } }
+    /// C for Rust is C23: `f(...)` (any arguments) is only valid C from C23 on
+    fn std(self) -> &'static str { match self { Lang::Cpp => "-std=gnu++20", Lang::RustC => "-std=gnu2x", Lang::C => "-std=gnu17" } }
+    fn compiler(self) -> Option<String> {
+        let list: &[&str] = match self { Lang::C => &["gcc", "clang", "cc"], Lang::Cpp => &["g++", "clang++"], Lang::RustC => &["clang"] };
+        list.iter().find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)).map(|c| c.to_string())
+    }
+    /// flags that let Ghidra's loose integer/pointer mixing through
+    fn lenient(self, cc: &str) -> Vec<&'static str> {
+        let mut v = vec!["-m32", self.std(), "-w", "-fno-builtin"];
+        if self == Lang::Cpp {
+            v.push("-fpermissive");
+        } else {
+            v.extend(["-Wno-error=int-conversion", "-Wno-error=incompatible-pointer-types", "-Wno-error=implicit-function-declaration", "-Wno-error=implicit-int"]);
+            if cc.contains("gcc") || cc == "cc" { v.push("-Wno-error=return-mismatch"); } else { v.push("-Wno-error=return-type"); }
+        }
+        v
+    }
+}
+
+/// C++ keywords Ghidra uses as names (`this` for the object in __thiscall methods, …)
+const CPP_WORDS: &[&str] = &["this", "new", "delete", "class", "template", "typename", "namespace", "private", "public",
+    "protected", "operator", "friend", "virtual", "try", "catch", "throw", "explicit", "export", "mutable", "using",
+    "and", "or", "not", "xor", "bitand", "bitor", "compl", "nullptr", "char8_t", "concept", "requires", "co_await",
+    "co_return", "co_yield", "decltype", "noexcept", "static_assert", "thread_local", "alignas", "alignof", "typeid"];
+
+fn cpp_safe(text: &str) -> String {
+    let re = Regex::new(&format!(r"\b({})\b", CPP_WORDS.join("|"))).unwrap();
+    re.replace_all(text, "${1}_").into_owned()
 }
 
 #[derive(Deserialize)]
@@ -115,7 +167,7 @@ pub fn ghidra_h() -> String {
         "typedef uint64_t uint6; typedef int64_t int6; typedef uint64_t uint7; typedef int64_t int7;".into(),
         "typedef struct { uint64_t lo, hi; } int16; typedef struct { uint64_t lo, hi; } uint16;   /* no __int128 in 32-bit */".into(),
         "typedef long double float10; typedef uint16_t wchar16; typedef uint32_t wchar32;".into(),
-        "typedef uint64_t code(); typedef void *pointer; typedef uint64_t pointer64;".into(),
+        "typedef uint64_t code(); typedef void *pointer; typedef void *pointer32; typedef uint64_t pointer64;".into(),
         "void halt_baddata(void); void halt_unimplemented(void);".into(),
         "/* 32-bit x86 calling conventions as Ghidra writes them (MSVC names, GCC attributes) */".into(),
         "#define __cdecl __attribute__((cdecl))".into(),
@@ -123,6 +175,8 @@ pub fn ghidra_h() -> String {
         "#define __fastcall __attribute__((fastcall))".into(),
         "#define __thiscall __attribute__((thiscall))".into(),
         "#define __vectorcall".into(),
+        "/* types the C names but never defines (C++ library classes and the like), as opaque structs */".into(),
+        "#include \"opaque.h\"".into(),
         String::new(),
     ];
     for a in 1..=8u32 {
@@ -180,11 +234,66 @@ fn own_types(types_h: &str) -> String {
     types_h.lines().filter(|l| !basic.is_match(l.trim())).collect::<Vec<_>>().join("\n") + "\n"
 }
 
-fn compiles(cc: &str, dir: &Path, header: &str) -> Result<(), String> {
-    let probe = dir.join("probe.c");
+/// Like `compiles`, but type names the compiler does not know are declared as opaque structs in
+/// opaque.h (C++ classes Ghidra names but never defines, e.g. `facet`), and it tries again.
+fn compiles(cc: &str, dir: &Path, header: &str, lang: Lang) -> Result<(), String> {
+    // gcc/clang: "unknown type name"; g++: "does not name a type", "has not been declared"
+    let unknown = Regex::new(r"(?:unknown type name ['‘](\w+)['’])|(?:['‘](\w+)['’] (?:does not name a type|has not been declared|was not declared in this scope))").unwrap();
+    let expected = Regex::new(r"(?m)^(\S+\.h):(\d+):\d+: error: expected ‘[,;]’ or ‘[,;]’ before").unwrap();
+    let opaque = dir.join("opaque.h");
+    if !opaque.exists() {
+        fs::write(&opaque, "#pragma once\n").map_err(|e| e.to_string())?;
+    }
+    let mut last = String::new();
+    for _ in 0..40 {
+        match compiles_once(cc, dir, header, lang) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let mut o = fs::read_to_string(&opaque).unwrap_or_default();
+                let mut added = 0;
+                let mut names: Vec<String> = unknown.captures_iter(&e).map(|c| c.get(1).or(c.get(2)).unwrap().as_str().to_string()).collect();
+                // `T __cdecl f();` with T unknown reads as a variable T, and GCC says "expected ',' or ';'
+                // before 'f'": then T is the first word of that line
+                for c in expected.captures_iter(&e) {
+                    let (file, line) = (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str().parse::<usize>().unwrap_or(0));
+                    if let Some(text) = fs::read_to_string(file).ok().and_then(|t| t.lines().nth(line.wrapping_sub(1)).map(|s| s.to_string())) {
+                        let w: Vec<&str> = text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).filter(|w| !w.is_empty()).collect();
+                        if let Some(first) = w.iter().find(|w| !["const", "volatile", "extern", "static", "unsigned", "signed"].contains(w)) {
+                            if !C_WORDS.contains(first) && !first.chars().next().unwrap().is_ascii_digit() {
+                                names.push(first.to_string());
+                            }
+                        }
+                    }
+                }
+                for n in &names {
+                    let n = n.as_str();
+                    let line = format!("typedef struct {0} {0};\n", n);
+                    if !o.contains(&line) {
+                        o.push_str(&line);
+                        added += 1;
+                    }
+                }
+                if added == 0 {
+                    return Err(e.lines().take(6).collect::<Vec<_>>().join("\n"));
+                }
+                fs::write(&opaque, o).map_err(|e| e.to_string())?;
+                last = e;
+            }
+        }
+    }
+    Err(last.lines().take(6).collect::<Vec<_>>().join("\n"))
+}
+
+const C_WORDS: &[&str] = &["void", "char", "short", "int", "long", "float", "double", "struct", "union", "enum",
+    "bool", "typedef", "inline", "__attribute__", "__cdecl", "__stdcall", "__fastcall", "__thiscall", "undefined", "undefined1",
+    "undefined2", "undefined4", "undefined8", "byte", "word", "dword", "uint", "ushort", "uchar", "ulong", "code", "pointer"];
+
+fn compiles_once(cc: &str, dir: &Path, header: &str, lang: Lang) -> Result<(), String> {
+    let probe = dir.join(format!("probe.{}", lang.ext()));
     fs::write(&probe, format!("#include \"{}\"\nint dummy_probe;\n", header)).map_err(|e| e.to_string())?;
     let out = Command::new(cc)
-        .args(["-m32", "-std=gnu17", "-w", "-fsyntax-only", "-I"])
+        .args(lang.lenient(cc))
+        .args(["-fsyntax-only", "-I"])
         .arg(dir)
         .arg(&probe)
         .output()
@@ -193,12 +302,15 @@ fn compiles(cc: &str, dir: &Path, header: &str) -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).lines().take(6).collect::<Vec<_>>().join("\n"))
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
 }
 
 /// Ghidra writes 16-byte values (vector registers) as `undefined1 [16]`: in a signature that is not C.
 fn fix_signature(sig: &str) -> String {
+    // Ghidra says void where callers still read EAX: on x86 every function leaves something there
+    let void_ret = Regex::new(r"^(\s*)void\s+([^*\s])").unwrap();
+    let sig = &*void_ret.replace(sig, "${1}undefined4 $2").into_owned();
     let ret = Regex::new(r"undefined1\s+\[16\]").unwrap();
     let param = Regex::new(r"undefined1\s+(\w+)\s*\[16\]").unwrap();
     let s = param.replace_all(sig, "undefined16 $1");
@@ -208,7 +320,7 @@ fn fix_signature(sig: &str) -> String {
 /// The function's C with declarations for the registers it reads but never declares (in_x8, unaff_x19 …),
 /// and the export's comment line dropped.
 fn fix_function(text: &str, declared_elsewhere: &HashSet<String>) -> String {
-    let reg = Regex::new(r"\b((?:in|unaff|extraout)_[A-Za-z0-9_]+)\b").unwrap();
+    let reg = Regex::new(r"\b((?:in|unaff|extraout)_[A-Za-z0-9_]+|register0x[0-9a-f]+)\b").unwrap();
     let decl = Regex::new(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*;").unwrap();
     let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with("/* Function:")).collect();
     let Some(open) = lines.iter().position(|l| l.trim() == "{") else { return lines.join("\n") };
@@ -242,7 +354,7 @@ fn fix_function(text: &str, declared_elsewhere: &HashSet<String>) -> String {
             Some('d') if reg_part[1..].chars().all(|c| c.is_ascii_digit()) => "double",
             Some('q') if reg_part[1..].chars().all(|c| c.is_ascii_digit()) => "undefined16",
             Some('w') if reg_part[1..].chars().all(|c| c.is_ascii_digit()) => "undefined4",
-            _ => "undefined8",
+            _ => "undefined4",
         };
         let init = if t == "undefined16" { "{0}" } else { "0" };
         out.push(format!("  {} {} = {};", t, n, init));
@@ -273,11 +385,21 @@ fn loose_prototype(sig: &str) -> String {
 }
 
 pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool>) -> Result<BuildReport, String> {
+    build_lang(project_dir, Lang::C, tx, cancel)
+}
+
+pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool>) -> Result<BuildReport, String> {
+    let cxx = lang == Lang::Cpp;
+    let strict = lang != Lang::C;
     let t0 = std::time::Instant::now();
     let log = |m: String| {
         let _ = tx.send(BuildEvent::Log(m));
     };
-    let cc = find_compiler().ok_or("No C compiler found: install gcc or clang (sudo pacman -S gcc)")?;
+    let cc = lang.compiler().ok_or(match lang {
+        Lang::C => "No C compiler found: install gcc or clang (sudo pacman -S gcc)",
+        Lang::Cpp => "No C++ compiler found: install g++ (sudo pacman -S gcc)",
+        Lang::RustC => "clang is needed to prepare the C for c2rust (sudo pacman -S clang)",
+    })?;
     let export = project_dir.join("export");
     let funcs: Vec<Func> = serde_json::from_str(
         &fs::read_to_string(export.join("functions.json")).map_err(|_| "Decompile the game first (no export/functions.json)")?,
@@ -291,7 +413,7 @@ pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool
         log("This project was decompiled before the Build feature: globals are guessed. Decompile it again for a better build.".into());
     }
 
-    let build = project_dir.join("build");
+    let build = project_dir.join(lang.folder());
     let inc = build.join("include");
     let obj = build.join("obj");
     let errs = build.join("errors");
@@ -301,13 +423,14 @@ pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     fs::write(inc.join("ghidra.h"), ghidra_h()).map_err(|e| e.to_string())?;
+    fs::write(inc.join("opaque.h"), "#pragma once\n").map_err(|e| e.to_string())?;
 
     // the program's data types, if they compile on their own
     let mut with_types = false;
     if let Ok(t) = fs::read_to_string(export.join("types.h")) {
         if !t.starts_with("/* the data types could not") {
             fs::write(inc.join("types.h"), format!("#pragma once\n#include \"ghidra.h\"\n{}", own_types(&t))).map_err(|e| e.to_string())?;
-            match compiles(&cc, &inc, "types.h") {
+            match compiles(&cc, &inc, "types.h", lang) {
                 Ok(()) => with_types = true,
                 Err(e) => log(format!("The program's data types do not compile as a whole, so they are left out:\n{}", e)),
             }
@@ -331,7 +454,7 @@ pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool
         .enumerate()
         .filter_map(|(i, f)| fs::read_to_string(export.join("decompiled").join(&f.c_file)).ok().map(|t| (i, t)))
         .collect();
-    let named = Regex::new(r"\b((?:PTR|DAT|s|u|BYTE|WORD|DWORD|QWORD|FLOAT|DOUBLE|switchD|switchdataD)_\w*?[0-9a-f]{8,})\b").unwrap();
+    let named = Regex::new(r"\b((?:_?(?:PTR|DAT|LAB|s|u|BYTE|WORD|DWORD|QWORD|FLOAT|DOUBLE|switchD|switchdataD)_\w*?[0-9a-f]{8,})|[A-Za-z]\w*_exref)\b").unwrap();
     let call = Regex::new(r"\b([A-Za-z_]\w*)\s*\(").unwrap();
     const KW: &[&str] = &["if", "while", "for", "switch", "return", "sizeof", "do", "else", "case", "goto"];
     let mut externals: BTreeSet<String> = BTreeSet::new();
@@ -341,7 +464,10 @@ pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool
             let n = c[1].to_string();
             if !gl.contains_key(&n) && !fnames.contains(&n) {
                 guessed.insert(n.clone());
-                let ty = if n.starts_with("PTR_") { "undefined *" } else if n.starts_with("s_") || n.starts_with("u_") { "char[1]" } else { "undefined8" };
+                let ty = if n.starts_with("PTR_") { "undefined *" }
+                    else if n.starts_with("s_") || n.starts_with("u_") || n.starts_with("LAB_") { "char[1]" }
+                    else if n.ends_with("_exref") { "undefined4 *" }
+                    else { "undefined8" };
                 gl.insert(n, ty.to_string());
             }
         }
@@ -405,24 +531,43 @@ pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool
         }
         let sig = own_sig.get(&f.name).cloned().unwrap_or_else(|| f.decomp_sig.clone());
         if sig.is_empty() || !sig.contains(&f.name) {
-            h.push(format!("undefined8 {}();", f.name));
+            h.push(format!("undefined8 {}({});", f.name, if strict { "..." } else { "" }));
+        } else if strict {
+            // full prototypes: C++ needs them, and c2rust needs them to type the calls
+            let s = sig.trim_end_matches(';');
+            h.push(format!("{};", if cxx { cpp_safe(s) } else { s.to_string() }));
         } else {
             h.push(format!("{};", loose_prototype(sig.trim_end_matches(';'))));
         }
     }
+    // a type name (undefined1, dword, …) cannot also be a function
+    let typenames: HashSet<String> = Regex::new(r"typedef [^;]*?(\w+)\s*(?:\(\))?;").unwrap()
+        .captures_iter(&ghidra_h()).map(|c| c[1].to_string()).collect();
+    let typedef_list = Regex::new(r"typedef ([^;]*);").unwrap();
+    let mut typenames = typenames;
+    for c in typedef_list.captures_iter(&ghidra_h()) {
+        if let Some(w) = c[1].split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).filter(|w| !w.is_empty()).last() { typenames.insert(w.to_string()); }
+    }
     for n in &externals {
-        if !seen.contains(n) {
-            h.push(format!("undefined8 {}();", n));
+        if !seen.contains(n) && !typenames.contains(n) {
+            h.push(format!("undefined8 {}({});", n, if strict { "..." } else { "" }));
         }
+    }
+    if cxx {
+        // C linkage for everything the game declares, so C and C++ objects link together
+        let at = h.iter().position(|l| l.starts_with("#include")).map(|i| i + 1).unwrap_or(2);
+        h.insert(at, "#ifdef __cplusplus\nextern \"C\" {\n#endif".into());
+        h.push("#ifdef __cplusplus\n}\n#endif".into());
     }
     let _ = &funcs.iter().map(|f| &f.signature).count();
     fs::write(inc.join("game.h"), h.join("\n") + "\n").map_err(|e| e.to_string())?;
-    if let Err(e) = compiles(&cc, &inc, "game.h") {
+    if let Err(e) = compiles(&cc, &inc, "game.h", lang) {
         return Err(format!("The generated game.h does not compile, so nothing can be built:\n{}", e));
     }
     log(format!(
-        "Compiling {} functions with {} ({} globals declared{}) …",
+        "Compiling {} functions as {} with {} ({} globals declared{}) …",
         units.len(),
+        lang.name(),
         cc,
         gl.len(),
         if with_types { ", the program's data types included" } else { "" }
@@ -435,7 +580,10 @@ pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool
     let declared: HashSet<String> = gl.keys().cloned().collect();
     let jobs: Vec<(String, String, String)> = texts
         .iter()
-        .map(|(i, t)| (units[*i].name.clone(), units[*i].c_file.clone(), fix_function(t, &declared)))
+        .map(|(i, t)| {
+            let code = fix_function(t, &declared);
+            (units[*i].name.clone(), units[*i].c_file.clone(), if cxx { cpp_safe(&code) } else { code })
+        })
         .collect();
     let total = jobs.len();
     let next = Arc::new(AtomicUsize::new(0));
@@ -457,13 +605,12 @@ pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool
             }
             let (name, c_file, code) = &jobs[i];
             let stem = c_file.trim_end_matches(".c");
-            let cpath = src.join(format!("{}.c", stem));
+            let cpath = src.join(format!("{}.{}", stem, lang.ext()));
             let _ = fs::write(&cpath, format!("#include \"game.h\"\n\n{}", code));
             let out = Command::new(&cc)
                 // Ghidra's C converts freely between integers and pointers: allowed, as C was before GCC 14
-                .args(["-m32", "-std=gnu17", "-w", "-O0", "-fno-builtin", "-Wno-error=int-conversion",
-                       "-Wno-error=incompatible-pointer-types", "-Wno-error=implicit-function-declaration",
-                       "-Wno-error=return-mismatch", "-Wno-error=implicit-int", "-c", "-I"])
+                .args(lang.lenient(&cc))
+                .args(["-O0", "-c", "-I"])
                 .arg(&inc)
                 .arg(&cpath)
                 .arg("-o")
@@ -524,7 +671,8 @@ pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool
         seconds: t0.elapsed().as_secs_f32(),
     };
     let mut txt = format!(
-        "Build of {}: {} of {} functions compile ({:.0}%), {} not decompiled, {:.0} s with {}.\nLibrary: {}\n\n",
+        "{} build of {}: {} of {} functions compile ({:.0}%), {} not decompiled, {:.0} s with {}.\nLibrary: {}\n\n",
+        lang.name(),
         project_dir.display(),
         ok,
         total,
@@ -538,6 +686,18 @@ pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool
         txt.push_str(&format!("FAIL {}: {}\n", f.name, f.error));
     }
     let _ = fs::write(build.join("report.txt"), txt);
+    if cxx {
+        let _ = fs::write(build.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.16)\nproject(game CXX)\nfile(GLOB SOURCES src/*.cpp)\n\
+             add_library(game STATIC ${SOURCES})\ntarget_include_directories(game PRIVATE include)\n\
+             target_compile_options(game PRIVATE -m32 -std=gnu++20 -fpermissive -w)\n");
+        let _ = fs::write(build.join("README.txt"),
+            "The game's code as C++, exported by Xbox Studio from Ghidra's decompiled C.\n\n\
+             src/<address>_<name>.cpp  one file per function\ninclude/game.h            every global and function (extern \"C\")\n\
+             include/ghidra.h          the types and operations Ghidra's code uses\n\n\
+             Built as 32-bit x86 (-m32). It compiles on a PC but is not a working game: the code still calls the\n\
+             Xbox kernel and talks to Xbox hardware. report.txt lists the functions that do not compile yet.\n");
+    }
     let _ = fs::write(build.join("report.json"), serde_json::to_string_pretty(&report).unwrap_or_default());
     Ok(report)
 }

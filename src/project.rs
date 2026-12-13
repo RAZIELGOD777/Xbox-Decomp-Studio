@@ -133,3 +133,30 @@ impl Project {
             .unwrap_or_else(|_| format!("; {} not found", f.asm_file))
     }
 }
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct StringItem { #[serde(default)] pub address: String, #[serde(default)] pub length: u32, #[serde(default)] pub value: String }
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Symbol {
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub address: String,
+    #[serde(default, rename = "type")] pub kind: String,
+    #[serde(default)] pub source: String,
+}
+
+impl Project {
+    pub fn strings(&self) -> Vec<StringItem> {
+        fs::read_to_string(self.dir.join("export").join("strings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+    pub fn symbols(&self) -> Vec<Symbol> {
+        fs::read_to_string(self.dir.join("export").join("symbols.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+    /// your notes per function, by address (notes.json in the project)
+    pub fn notes(&self) -> std::collections::BTreeMap<String, String> {
+        fs::read_to_string(self.dir.join("notes.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+    pub fn save_notes(&self, n: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+        fs::write(self.dir.join("notes.json"), serde_json::to_string_pretty(n).unwrap()).map_err(|e| e.to_string())
+    }
+}

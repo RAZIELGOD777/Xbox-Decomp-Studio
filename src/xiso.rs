@@ -132,3 +132,52 @@ pub fn read_game_xbe(game: &Path) -> Result<Vec<u8>, String> {
     let e = x.find("default.xbe")?;
     x.read(&e)
 }
+
+/// One file of a game (on its disc image or in its folder).
+#[derive(Clone)]
+pub struct GameFile { pub path: String, pub size: u64 }
+
+/// every file of a game: walked from the disc image, or from the game's folder
+pub fn game_files(game: &Path) -> Result<Vec<GameFile>, String> {
+    let mut out = Vec::new();
+    if game.is_dir() {
+        let mut todo = vec![game.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten() {
+                let p = e.path();
+                if p.is_dir() { todo.push(p); continue; }
+                let rel = p.strip_prefix(game).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                out.push(GameFile { path: rel, size: e.metadata().map(|m| m.len()).unwrap_or(0) });
+            }
+        }
+    } else if game.extension().map(|e| e.eq_ignore_ascii_case("xbe")).unwrap_or(false) {
+        let size = std::fs::metadata(game).map(|m| m.len()).unwrap_or(0);
+        out.push(GameFile { path: game.file_name().unwrap().to_string_lossy().into_owned(), size });
+    } else {
+        let mut x = Xiso::open(game)?;
+        for (p, e) in x.walk()? { out.push(GameFile { path: p, size: e.size as u64 }); }
+    }
+    out.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+    Ok(out)
+}
+
+/// copy files of a game to `dest` (keeping their folders); `progress(done, total)` after each
+pub fn extract(game: &Path, files: &[String], dest: &Path, cancel: &std::sync::atomic::AtomicBool,
+               mut progress: impl FnMut(usize, usize)) -> Result<usize, String> {
+    let mut iso = if game.is_dir() || game.extension().map(|e| e.eq_ignore_ascii_case("xbe")).unwrap_or(false) { None } else { Some(Xiso::open(game)?) };
+    let mut n = 0;
+    for (i, rel) in files.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+        let out = dest.join(rel);
+        if let Some(p) = out.parent() { std::fs::create_dir_all(p).map_err(|e| e.to_string())?; }
+        let data = match &mut iso {
+            Some(x) => { let e = x.find(rel)?; x.read(&e)? }
+            None if game.is_dir() => std::fs::read(game.join(rel)).map_err(|e| e.to_string())?,
+            None => std::fs::read(game).map_err(|e| e.to_string())?,
+        };
+        std::fs::write(&out, data).map_err(|e| format!("{}: {}", out.display(), e))?;
+        n += 1;
+        progress(i + 1, files.len());
+    }
+    Ok(n)
+}

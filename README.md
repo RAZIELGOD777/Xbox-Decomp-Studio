@@ -47,3 +47,7 @@ cargo build --release
 - No game data, keys or Microsoft code are included. Bring your own legally dumped games.
 - The kernel export names come from nxdk's `xboxkrnl.exe.def` (CC0-1.0).
 - Xbox is a trademark of Microsoft. This project is not affiliated with Microsoft.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

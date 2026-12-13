@@ -2,6 +2,7 @@
 name = "xbox-studio"
 version = "1.0.0"
 edition = "2021"
+license = "MIT"
 description = "Original Xbox decompilation studio: read XBE / XISO games, decompile them to C with Ghidra, compile-check the code"
 
 [dependencies]

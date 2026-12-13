@@ -1,0 +1,7 @@
+/target
+/dist
+/build_appimage
+*.AppImage
+*.iso
+*.xbe
+*.keys

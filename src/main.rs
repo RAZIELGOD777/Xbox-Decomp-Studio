@@ -1,0 +1,86 @@
+mod builder;
+mod config;
+mod ghidra;
+mod kernel;
+mod project;
+mod syntax;
+mod ui;
+mod xbe;
+mod xiso;
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+fn arg_after(args: &[String], flag: &str) -> Option<(usize, PathBuf)> {
+    args.iter().position(|a| a == flag).map(|i| (i, PathBuf::from(args.get(i + 1).cloned().unwrap_or_default())))
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    // --info <game>: what the studio reads from a game (folder, .iso or .xbe)
+    if let Some((_, g)) = arg_after(&args, "--info") {
+        match project::Game::load(&g) {
+            Ok(game) => {
+                let x = &game.info;
+                println!("{} | {} | region {} | {} | XDK {} | entry 0x{:X} | {} sections | {} kernel imports | title image {}",
+                    x.title, x.title_id_text(), x.region_text(), x.kind, x.xdk(), x.entry, x.sections.len(), x.kernel_imports.len(),
+                    game.image.as_ref().map(|i| format!("{}x{}", i.0, i.1)).unwrap_or("none".into()));
+                std::process::exit(0)
+            }
+            Err(e) => { eprintln!("{}: {}", g.display(), e); std::process::exit(1) }
+        }
+    }
+    // --to-pe <game> <out.exe>: the PE file Ghidra gets
+    if let Some((i, g)) = arg_after(&args, "--to-pe") {
+        let out = PathBuf::from(args.get(i + 2).cloned().unwrap_or("game.exe".into()));
+        let r = xiso::read_game_xbe(&g).and_then(xbe::Xbe::parse).and_then(|x| x.to_pe());
+        match r {
+            Ok(pe) => { std::fs::write(&out, &pe).unwrap(); println!("{} ({} KB)", out.display(), pe.len() / 1024); std::process::exit(0) }
+            Err(e) => { eprintln!("{}", e); std::process::exit(1) }
+        }
+    }
+    // --decompile <game> [project dir]: the whole Decompile step without the window
+    if let Some((i, g)) = arg_after(&args, "--decompile") {
+        let s = config::Settings::load();
+        let game = project::Game::load(&g).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1) });
+        let dir = args.get(i + 2).map(PathBuf::from).unwrap_or_else(|| game.project_dir(&s.projects_dir));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for ev in rx {
+                match ev {
+                    ghidra::Event::Log(m) => if m.contains("XBOX_STUDIO") || m.contains("ERROR") { println!("{}", m) },
+                    ghidra::Event::Stage(m, f) => println!("[{:3.0}%] {}", f * 100.0, m),
+                    ghidra::Event::Done(_) => {}
+                }
+            }
+        });
+        match ghidra::decompile(&g, &dir, &s, &tx, Arc::new(AtomicBool::new(false))) {
+            Ok(p) => { println!("project: {}", p.display()); std::process::exit(0) }
+            Err(e) => { eprintln!("{}", e); std::process::exit(1) }
+        }
+    }
+    // --build <project dir>: compile the decompiled C (the Build page without the window)
+    if let Some((_, dir)) = arg_after(&args, "--build") {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { for ev in rx { if let builder::BuildEvent::Log(m) = ev { println!("{}", m) } } });
+        match builder::build(&dir, &tx, Arc::new(AtomicBool::new(false))) {
+            Ok(r) => {
+                println!("{} of {} functions compile; {} failed; {:.0} s", r.ok, r.total, r.failed.len(), r.seconds);
+                std::process::exit(0)
+            }
+            Err(e) => { eprintln!("{}", e); std::process::exit(1) }
+        }
+    }
+
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Xbox Studio")
+            .with_app_id("xbox-studio")
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([980.0, 640.0])
+            .with_icon(std::sync::Arc::new(ui::icon())),
+        ..Default::default()
+    };
+    eframe::run_native("Xbox Studio", opts, Box::new(|cc| Ok(Box::new(ui::App::new(cc)))))
+}

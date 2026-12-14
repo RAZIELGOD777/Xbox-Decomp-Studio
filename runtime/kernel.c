@@ -255,7 +255,7 @@ static u32 vm_alloc(u32 size) {
 
 /* ------------------------------------------------------------------ handles */
 enum { H_NONE, H_FILE, H_EVENT, H_THREAD, H_SEM, H_MUTANT, H_TIMER, H_LINK, H_OTHER };
-typedef struct { int type; void *host; u32 obj; char link[160]; i64 pos; } Handle;
+typedef struct { int type; void *host; u32 obj; char link[160]; i64 pos; int async; } Handle;
 #define NH 4096
 static Handle ht[NH];
 
@@ -263,7 +263,7 @@ static u32 h_new(int type, void *host, u32 obj) {
     pthread_mutex_lock(&big);
     for (int i = 1; i < NH; i++)
         if (!ht[i].type) {
-            ht[i].type = type; ht[i].host = host; ht[i].obj = obj; ht[i].link[0] = 0; ht[i].pos = 0;
+            ht[i].type = type; ht[i].host = host; ht[i].obj = obj; ht[i].link[0] = 0; ht[i].pos = 0; ht[i].async = 0;
             pthread_mutex_unlock(&big);
             return 0x1000u + (u32)i * 4;
         }
@@ -335,7 +335,8 @@ static u32 call_guest3(u32 fn, u32 x, u32 y, u32 z) {
 }
 static void queue_apc(KThreadInfo *t, u32 fn, u32 x, u32 y, u32 z) {
     pthread_mutex_lock(&big);
-    if (t->napc < 16) { u32 *q = t->apc[t->napc]; q[0] = fn; q[1] = x; q[2] = y; q[3] = z; t->napc++; }
+    if (t->napc < (int)(sizeof t->apc / sizeof t->apc[0])) { u32 *q = t->apc[t->napc]; q[0] = fn; q[1] = x; q[2] = y; q[3] = z; t->napc++; }
+    else { static int n; if (n++ < 4) rt_log("thread %u: too many APCs waiting, one dropped", t->id); }
     pthread_cond_broadcast(&wake);
     pthread_mutex_unlock(&big);
 }
@@ -1062,6 +1063,7 @@ static u32 open_file(u32 ph, u32 oa, u32 io, u32 disp, u32 options) {
     if (!f) { iosb(io, st, 0); return st; }
     if (options & 0x1000) dfile_set_delete(f, 1);                     /* FILE_DELETE_ON_CLOSE */
     u32 h = h_new(H_FILE, f, 0);
+    h_get(h)->async = !(options & 0x30);                               /* no FILE_SYNCHRONOUS_IO_(NON)ALERT */
     snprintf(h_get(h)->link, sizeof h_get(h)->link, "%s", name);
     if (getenv("XR_TRACE_IO")) rt_log("open: %s -> handle %u (disposition %u, options %X, access %X)", name, h, disp, options, U32(oa) ? 0 : 0);
     U32(ph) = h;
@@ -1086,11 +1088,19 @@ K(NtReadFile) {
       if (tr > 0) { tr--; rt_log("read: handle %u, %u bytes at %lld into %08X -> %lld (event %08X apc %08X ctx %08X iosb %08X, from %08X)", a[0], a[6], (long long)off, a[5], (long long)n, a[1], a[2], a[3], a[4], cur_thread ? cur_thread->call_from : 0); } }
     if (n < 0) { iosb(a[4], ST_UNSUCCESSFUL, 0); return ST_UNSUCCESSFUL; }
     set_pos(h, off + n);
-    if (n == 0 && a[6]) { iosb(a[4], ST_END_OF_FILE, 0); return ST_END_OF_FILE; }
-    iosb(a[4], ST_OK, (u32)n);
+    /* past the end. On an asynchronous handle the read fails at once, the way NT fails a request
+     * before it is queued: the status block is left alone, no event, no APC (ReadFile then returns
+     * FALSE with ERROR_HANDLE_EOF and the game never waits for it: Forza's wad reader) */
+    if (n == 0 && a[6]) {
+        if (h->async) return ST_END_OF_FILE;
+        iosb(a[4], ST_END_OF_FILE, 0);
+        return ST_END_OF_FILE;
+    }
+    u32 st = ST_OK;
+    iosb(a[4], st, (u32)n);
     if (a[1]) { u32 o = handle_obj(a[1]); if (o) { I32(o + 4) = 1; signal_all(); } }
     if (a[2] && cur_thread) queue_apc(cur_thread, a[2], a[3], a[4], 0);
-    return ST_OK;
+    return st;
 }
 K(NtWriteFile) {
     Handle *h = h_get(a[0]);
@@ -1614,6 +1624,9 @@ void kernel_init(void) {
     void *m2 = mmap(P(0xF0000000u), CONTIG_END - CONTIG_BASE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
     if (m1 != P(CONTIG_BASE)) rt_log("could not map memory at 0x%08X", CONTIG_BASE);
     if (m2 != P(0xF0000000u)) rt_log("could not map the memory mirror at 0xF0000000");
+    /* a spare megabyte after the 64 MB: the GPU and video readers (and Army Men's overlay at the very
+     * top of memory) may read a row past the end */
+    mmap(P(CONTIG_END), 1u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     R(DbgPrint); R(RtlSprintf); R(RtlSnprintf); R(RtlVsprintf); R(RtlVsnprintf); R(DbgBreakPoint);
     R(KeBugCheck); R(KeBugCheckEx); R(HalReturnToFirmware); R(RtlRaiseException);
     R(KeQueryPerformanceCounter); R(KeQueryPerformanceFrequency); R(KeQuerySystemTime);

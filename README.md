@@ -97,11 +97,16 @@ scratch for this project) runs that code directly on your PC instead of emulatin
 - **Cache drives**: delete-on-close, rename, and FATX-like overwrite (a file overwritten and given a
   length again keeps its bytes) — JSRF's and Forza's cache copies depend on these.
 
+- **2D objects**: the surface (0x62), image blit (0x9F) and memory copy (0x39) objects keep their own
+  state, so their DMA contexts no longer replace the 3D engine's.
+- **Asynchronous reads past the end of a file** fail at once, as on NT (no status, event or APC);
+  Forza's and JSRF's loaders rely on it.
+
 Status (30-second runs): all 8 test games run without crashing. Halo shows its main menu, Black its
-title screen, 007 its legal screen, Close Combat its title background, JSRF its Smilebit logo, Army
-Men its intro movie and loading screen. Corvette's picture is still white and Forza stops at a
-"problem with the disc" message. Halo, Army Men, 007, Corvette and Close Combat make sound. Next:
-Corvette and Forza, then the effects DSPs.
+title screen, 007 its legal screen, Close Combat its title background, JSRF its intro logos, Army
+Men its intro movie and loading screen, Forza its intro movie, Corvette its legal screens (its TDK
+movie stays black). Halo, Army Men, 007, Corvette and Close Combat make sound. Next: getting into
+menus and 3D scenes, then the effects DSPs.
 
 Debugging aids (environment variables for `runtime/`): `XR_PROBE=addr,…` logs registers each time the
 game reaches an address (`XR_PROBE_SKIP=n` skips the first n), `XR_TRACE_IO=n` logs file opens, reads
@@ -109,7 +114,8 @@ and writes, `XR_FIFO_TRACE=n` logs command-buffer jumps, `XR_TRACE_METHODS=n` lo
 logs audio processor commands, `XR_AUDIO=0` turns sound off, `XR_VOLUME=0…1` sets its volume,
 `XR_WAV=file.wav` records it, `XR_NO_DRAW=1` skips drawing, `XR_RASTER_THREADS=n` sets the drawing
 threads, `XR_TRACE_VERTS=n` logs vertices, `XR_DUMP_VP=n` dumps vertex programs, `XR_TRACE_TEX=1` and
-`XR_TRACE_COMB=1` log textures and combiner setups, `XR_TRACE_FLIPS=1` logs frames, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
+`XR_TRACE_COMB=1` log textures and combiner setups, `XR_TRACE_VERTS_SKIP=n` skips vertices before
+logging, `XR_TRACE_2D=n` logs 2D object methods, `XR_DUMP_RAW=addr:pitch:w:h:file.ppm` saves a buffer, `XR_TRACE_FLIPS=1` logs frames, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
 memory at the end (`addr:off` follows a pointer), `XR_PROBE_STR=1` shows the text probe registers point
 to, and the end of every run lists each thread with the kernel call it is in.
 

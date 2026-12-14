@@ -162,14 +162,80 @@ void gpu_target(Target *t) {
     if (t->zfmt > 2) t->zbase = 0;
 }
 static u32 subch_class[8];
+/* ---- 2D: class 0x62 (two surfaces: where a blit reads and writes) and class 0x9F (image blit: a
+ * rectangle copied from the source surface to the destination), class 0x39 (memory to memory copy) */
+static u32 s2d_dma_src, s2d_dma_dst, s2d_format, s2d_pitch, s2d_off_src, s2d_off_dst;
+static u32 blit_in, blit_out;
+static u32 m2m_dma_in, m2m_dma_out, m2m_off_in, m2m_off_out, m2m_pitch_in, m2m_pitch_out, m2m_len, m2m_lines;
+static u32 blits;
+static void twod_method(u32 cls, u32 m, u32 v) {
+    if (cls == 0x62) {
+        switch (m) {
+        case 0x0184: s2d_dma_src = v; break;
+        case 0x0188: s2d_dma_dst = v; break;
+        case 0x0300: s2d_format = v; break;
+        case 0x0304: s2d_pitch = v; break;
+        case 0x0308: s2d_off_src = v; break;
+        case 0x030C: s2d_off_dst = v; break;
+        }
+    } else if (cls == 0x9F) {
+        switch (m) {
+        case 0x0300: blit_in = v; break;
+        case 0x0304: blit_out = v; break;
+        case 0x0308: {
+            nv2a_flush();                              /* triangles drawn before are copied */
+            u32 w = v & 0xFFFF, h = v >> 16;
+            u32 f = s2d_format & 0xFF;                 /* 1 Y8, 4/5 R5G6B5…, 0xA/0xB 32-bit */
+            u32 bpp = f == 1 ? 1 : (f >= 2 && f <= 5) ? 2 : 4;
+            u32 sp = s2d_pitch & 0xFFFF, dp = s2d_pitch >> 16;
+            u32 src = dma_base(s2d_dma_src) + s2d_off_src, dst = dma_base(s2d_dma_dst) + s2d_off_dst;
+            u32 sx = blit_in & 0xFFFF, sy = blit_in >> 16, dx = blit_out & 0xFFFF, dy = blit_out >> 16;
+            if (!w || !h || w > 4096 || h > 4096 || !sp || !dp) break;
+            for (u32 y = 0; y < h; y++)
+                memmove((u8 *)ram(dst + (dy + y) * dp + dx * bpp), (const u8 *)ram(src + (sy + y) * sp + sx * bpp), (size_t)w * bpp);
+            if (blits++ < 4) rt_log("gpu: blit %ux%u (%u bytes a pixel) from %08X (%u,%u) to %08X (%u,%u)", w, h, bpp, src, sx, sy, dst, dx, dy);
+            break;
+        }
+        }
+    } else if (cls == 0x39) {
+        switch (m) {
+        case 0x0184: m2m_dma_in = v; break;
+        case 0x0188: m2m_dma_out = v; break;
+        case 0x030C: m2m_off_in = v; break;
+        case 0x0310: m2m_off_out = v; break;
+        case 0x0314: m2m_pitch_in = v; break;
+        case 0x0318: m2m_pitch_out = v; break;
+        case 0x031C: m2m_len = v; break;
+        case 0x0320: m2m_lines = v; break;
+        case 0x0328: {                                  /* BUFFER_NOTIFY: the copy starts */
+            nv2a_flush();
+            u32 in = dma_base(m2m_dma_in) + m2m_off_in, out = dma_base(m2m_dma_out) + m2m_off_out;
+            if (m2m_len && m2m_len <= 0x400000 && m2m_lines <= 4096)
+                for (u32 y = 0; y < m2m_lines; y++) memmove((u8 *)ram(out + y * m2m_pitch_out), (const u8 *)ram(in + y * m2m_pitch_in), m2m_len);
+            break;
+        }
+        }
+    }
+}
 static void method(int sc, u32 m, u32 v) {
     { static int k = -1; if (k < 0) k = getenv("XR_TRACE_METHODS") ? 60 : 0;
       if (k > 0) { k--; rt_log("gpu: method %04X = %08X", m, v); } }
+    u32 cls = subch_class[sc];
+    if (cls && cls != 0x97 && m >= 0x180) {            /* the 2D objects: their own state */
+        counts[sc][(m >> 2) & 2047]++;
+        twod_method(cls, m, v);
+        return;
+    }
     if (m >= 0x180 && m < 0x1C0) ctx_dma[(m - 0x180) / 4] = v;
     if (m == 0) {                                   /* which class the object is: the 3D engine (0x97)? */
         u32 inst = object_inst(v);
         subch_class[sc] = inst != 0xFFFFFFFFu ? gpu[(0x700000 + inst) / 4] & 0xFF : 0;
+        { static u32 seen[16]; static int ns; int k;
+          for (k = 0; k < ns && seen[k] != (subch_class[sc] | (u32)sc << 8); k++) ;
+          if (k == ns && ns < 16) { seen[ns++] = subch_class[sc] | (u32)sc << 8; rt_log("gpu: subchannel %d: class %02X (object %08X)", sc, subch_class[sc], v); } }
     }
+    { static int k = -1; if (k < 0) k = getenv("XR_TRACE_2D") ? atoi(getenv("XR_TRACE_2D")) : 0;
+      if (k > 0 && subch_class[sc] != 0x97 && m) { k--; rt_log("gpu: class %02X method %04X = %08X", subch_class[sc], m, v); } }
     static int draw = -1;
     if (draw < 0) draw = !getenv("XR_NO_DRAW");
     if (draw && subch_class[sc] == 0x97 && m >= 0x100) nv2a_method(m, v);
@@ -378,7 +444,9 @@ static void overlay(u32 w, u32 h) {
     if (!iw || !ih || !ow || !oh || !pitch) return;
     u32 src = (base + off) & 0x03FFFFFFu;
     for (u32 y = 0; y < oh && oy + y < h; y++) {
-        const u8 *row = (const u8 *)ram(src + (y * ih / oh) * pitch);
+        u32 ra = (src + (y * ih / oh) * pitch) & 0x03FFFFFFu;
+        if (ra + iw * 2 > 0x04000000u) break;           /* rows past the end of memory */
+        const u8 *row = (const u8 *)ram(ra);
         u8 *o = pic + ((oy + y) * w + ox) * 3;
         for (u32 x = 0; x < ow && ox + x < w; x++, o += 3) {
             u32 sx = x * iw / ow;
@@ -400,6 +468,12 @@ static int picture(u32 *pw, u32 *ph) {
     int is555 = 0;
     if (done_fb && done_w && done_h && done_w <= 1920 && done_h <= 1080) {
         start = done_fb; pitch = done_pitch; bpp = (int)done_bpp; w = done_w; h = done_h; ax = done_ax; ay = done_ay; is555 = (int)done_555;
+        /* the clip at the flip may be a smaller pass's (Corvette flips with 320x240 set): the buffer is as
+         * wide as its pitch */
+        if (ax == 1 && ay == 1 && bpp && pitch >= w * (u32)bpp * 2) {
+            u32 fw = pitch / (u32)bpp;
+            if (fw == 640 || fw == 720 || fw == 1280 || fw == 1920) { w = fw; h = fw == 1920 ? 1080 : fw == 1280 ? 720 : 480; }
+        }
     } else {
         start = REG(0x600800) ? REG(0x600800) : disp_fb;
         pitch = disp_pitch ? disp_pitch : 640 * 4;
@@ -480,6 +554,14 @@ static void live_frame(void) {
 u32 gpu_stat(int which) { return which == 0 ? flips : which == 1 ? vblanks : clears; }
 
 void gpu_summary(void) {
+    if (getenv("XR_DUMP_RAW")) {                       /* addr:pitch:w:h:file — a buffer as 32-bit pixels */
+        u32 ad, pi, w, h; char fn[256];
+        if (sscanf(getenv("XR_DUMP_RAW"), "%x:%u:%u:%u:%255s", &ad, &pi, &w, &h, fn) == 5) {
+            FILE *f = fopen(fn, "wb");
+            if (f) { fprintf(f, "P6\n%u %u\n255\n", w, h);
+                for (u32 y = 0; y < h; y++) for (u32 x = 0; x < w; x++) { const u8 *q = (const u8 *)ram(ad + y * pi + x * 4); fputc(q[2], f); fputc(q[1], f); fputc(q[0], f); }
+                fclose(f); } }
+    }
     gpu_save_frame();
     rt_log("gpu: commands GET %08X PUT %08X%s; PGRAPH interrupts %08X, PMC %08X, flush bit %u", REG(0x3244), REG(0x3240),
            nop_wait ? " (waiting on a software method)" : "", REG(0x400100), REG(0x100), (REG(0x100410) >> 16) & 1);

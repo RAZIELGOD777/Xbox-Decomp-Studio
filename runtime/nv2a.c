@@ -195,7 +195,7 @@ static void vertex(float in[16][4]) {
     if ((exec_mode & 3) == 2) run_program(in, o);
     else {                                                    /* the fixed transform: position by the composite matrix */
         for (int j = 0; j < 4; j++)
-            o[0][j] = in[0][0] * composite[j] + in[0][1] * composite[4 + j] + in[0][2] * composite[8 + j] + in[0][3] * composite[12 + j];
+            o[0][j] = in[0][0] * composite[4 * j] + in[0][1] * composite[4 * j + 1] + in[0][2] * composite[4 * j + 2] + in[0][3] * composite[4 * j + 3];   /* rows */
         if (o[0][3] != 0) { float w = 1.0f / o[0][3]; o[0][0] = o[0][0] * w + vp_off[0]; o[0][1] = o[0][1] * w + vp_off[1]; o[0][2] = o[0][2] * w + vp_off[2]; }
         memcpy(o[3], in[3], sizeof o[3]);
         memcpy(o[4], in[4], sizeof o[4]);
@@ -209,11 +209,17 @@ static void vertex(float in[16][4]) {
     for (int t = 0; t < 4; t++) memcpy(x.tex[t], o[9 + t], sizeof x.tex[t]);
     verts++;
     last_vtx = x;
-    if (trace_verts > 0) {
+    static int vskip = -1;
+    if (vskip < 0) vskip = getenv("XR_TRACE_VERTS_SKIP") ? atoi(getenv("XR_TRACE_VERTS_SKIP")) : 0;
+    if (trace_verts > 0 && vskip > 0) vskip--;
+    else if (trace_verts > 0) {
         trace_verts--;
         rt_log("nv2a: vertex (%s, prim %u) in v0 %.2f %.2f %.2f %.2f v3 %.2f %.2f %.2f %.2f -> pos %.2f %.2f %.4f %.3f col %.2f %.2f %.2f %.2f",
                (exec_mode & 3) == 2 ? "program" : "fixed", prim, in[0][0], in[0][1], in[0][2], in[0][3], in[3][0], in[3][1], in[3][2], in[3][3],
                x.pos[0], x.pos[1], x.pos[2], x.pos[3], x.col[0], x.col[1], x.col[2], x.col[3]);
+        if ((exec_mode & 3) != 2) rt_log("   composite %.3g %.3g %.3g %.3g / %.3g %.3g %.3g %.3g / %.3g %.3g %.3g %.3g / %.3g %.3g %.3g %.3g; viewport offset %.3g %.3g %.3g %.3g",
+               composite[0], composite[1], composite[2], composite[3], composite[4], composite[5], composite[6], composite[7],
+               composite[8], composite[9], composite[10], composite[11], composite[12], composite[13], composite[14], composite[15], vp_off[0], vp_off[1], vp_off[2], vp_off[3]);
     }
     emit(&x);
 }
@@ -316,7 +322,7 @@ static void tex_setup(void) {
             t->on = 0;
         }
         if (t->w <= 0 || t->h <= 0 || t->w > 4096 || t->h > 4096) t->on = 0;
-        if (getenv("XR_TRACE_TEX")) { static u32 seen[64]; static int ns; u32 key = (u32)t->fmt << 24 ^ (u32)t->w << 12 ^ (u32)t->h; int k;
+        if (getenv("XR_TRACE_TEX")) { static u32 seen[64]; static int ns; u32 key = (u32)t->fmt << 24 ^ (u32)t->w << 12 ^ (u32)t->h ^ t->base * 7; int k;
             for (k = 0; k < ns && seen[k] != key; k++) ;
             if (k == ns && ns < 64) { seen[ns++] = key; rt_log("nv2a: texture %d: format %02X %dx%d %s pitch %u at %08X", i, t->fmt, t->w, t->h, t->swz ? "swizzled" : "linear", t->pitch, t->base); } }
         t->norm = t->swz || dxt;
@@ -838,14 +844,15 @@ static int queued_target_overlaps(u32 base, u32 size) {
     }
     return 0;
 }
+static u32 rej_target, rej_nan, rej_area, rej_off, rej_near;
 static void enqueue(const Vtx *a, const Vtx *b, const Vtx *c) {
-    if (!tgt.base || (tgt.swizzled && (tgt.sw > 4096 || tgt.sh > 4096))) return;
+    if (!tgt.base || (tgt.swizzled && (tgt.sw > 4096 || tgt.sh > 4096))) { rej_target++; return; }
     float x0 = a->pos[0], y0 = a->pos[1], x1 = b->pos[0], y1 = b->pos[1], x2 = c->pos[0], y2 = c->pos[1];
-    if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && isfinite(x2) && isfinite(y2))) return;
+    if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && isfinite(x2) && isfinite(y2))) { rej_nan++; return; }
     float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-    if (fabsf(area) < 1e-6f) return;
+    if (fabsf(area) < 1e-6f) { rej_area++; return; }
     if (mx3(x0, x1, x2) < (float)tgt.x0 || mn3(x0, x1, x2) > (float)(tgt.x0 + tgt.w) ||
-        mx3(y0, y1, y2) < (float)tgt.y0 || mn3(y0, y1, y2) > (float)(tgt.y0 + tgt.h)) return;
+        mx3(y0, y1, y2) < (float)tgt.y0 || mn3(y0, y1, y2) > (float)(tgt.y0 + tgt.h)) { rej_off++; return; }
     tris++;
     if (!queue) { queue = malloc(sizeof(Tri) * QTRIS); states = malloc(sizeof(PixState) * QSTATES); }
     if (nq == QTRIS || (cur_state < 0 && nstates == QSTATES)) nv2a_flush();
@@ -857,10 +864,10 @@ static void enqueue(const Vtx *a, const Vtx *b, const Vtx *c) {
         ps->blend_on = blend_on; ps->blend_src = blend_src; ps->blend_dst = blend_dst; ps->blend_col = blend_col;
         ps->blend_eq = blend_eq; ps->color_mask = color_mask;
         ps->comb = comb_seen && (comb_ctl & 0xFF);
-        if (getenv("XR_TRACE_COMB")) { static u32 seen[64]; static int ns; u32 key = comb_ctl * 31 + shader_prog * 7 + fin0 * 13 + fin1 * 17 + cc_in[0] * 3 + cc_out[0] * 5 + ca_in[0] * 11 + (tex[0].on ? tex[0].fmt : 0xFF) * 19 + blend_on * 23 + blend_src * 29 + blend_dst * 37; int k;
+        if (getenv("XR_TRACE_COMB")) { static u32 seen[64]; static int ns; u32 key = comb_ctl * 31 + shader_prog * 7 + fin0 * 13 + fin1 * 17 + cc_in[0] * 3 + cc_out[0] * 5 + ca_in[0] * 11 + (tex[0].on ? tex[0].fmt : 0xFF) * 19 + tgt.base * 41 + tgt.w * 43 + blend_on * 23 + blend_src * 29 + blend_dst * 37; int k;
             for (k = 0; k < ns && seen[k] != key; k++) ;
             if (k == ns && ns < 64) { seen[ns++] = key;
-            rt_log("nv2a: draw state: blend %u (%X %X eq %X), alpha test %u, target %08X %ux%u bpp %u, tex0 format %02X", blend_on, blend_src, blend_dst, blend_eq, alpha_test, tgt.base, tgt.w, tgt.h, tgt.bpp, tex[0].on ? tex[0].fmt : 0xFF);
+            rt_log("nv2a: draw state: blend %u (%X %X eq %X), alpha test %u, target %08X %ux%u bpp %u%s, tex0 format %02X at %08X %dx%d", blend_on, blend_src, blend_dst, blend_eq, alpha_test, tgt.base, tgt.w, tgt.h, tgt.bpp, tgt.swizzled ? " swizzled" : "", tex[0].on ? tex[0].fmt : 0xFF, tex[0].base, tex[0].w, tex[0].h);
             rt_log("nv2a: combiners: control %08X, shader %08X, final %08X %08X, consts %08X %08X tex0 %d", comb_ctl, shader_prog, fin0, fin1, fin_c[0], fin_c[1], tex[0].on);
             for (u32 st = 0; st < (comb_ctl & 0xFF) && st < 8; st++)
                 rt_log("   stage %u: colour in %08X out %08X, alpha in %08X out %08X, c0 %08X c1 %08X", st, cc_in[st], cc_out[st], ca_in[st], ca_out[st], cf0[st], cf1[st]); } }
@@ -904,7 +911,7 @@ static void raster(const Vtx *a, const Vtx *b, const Vtx *c) {
     const float NEAR = 1e-4f;
     int in = (a->pos[3] > NEAR) + (b->pos[3] > NEAR) + (c->pos[3] > NEAR);
     if (in == 3 || (a->pos[3] == 0 && b->pos[3] == 0 && c->pos[3] == 0)) { enqueue(a, b, c); return; }
-    if (in == 0) return;
+    if (in == 0) { rej_near++; return; }
     /* homogeneous copies (position × w), clipped, then divided again */
     Vtx h[3] = {*a, *b, *c}, poly[4];
     for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++) h[i].pos[k] *= h[i].pos[3];
@@ -1039,4 +1046,5 @@ void nv2a_method(u32 m, u32 v) {
 
 void nv2a_summary(void) {
     rt_log("nv2a: %u draws, %u vertices, %u triangles drawn, %u textures decoded; vertex program at %u, mode %X", draws, verts, tris, decoded, prog_start, exec_mode);
+    rt_log("nv2a: triangles not drawn: %u no target, %u not finite, %u no area, %u off the target, %u behind the camera", rej_target, rej_nan, rej_area, rej_off, rej_near);
 }

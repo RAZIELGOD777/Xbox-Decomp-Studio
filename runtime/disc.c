@@ -11,6 +11,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <ftw.h>
 
 struct DFile {
     int fd;            /* host file (folder games, save drives) or the iso */
@@ -216,10 +217,40 @@ static void dash_stub(const char *rel) {
     FILE *f = fopen(p, "wb");
     if (f) { fwrite(b, 1, sizeof b, f); fclose(f); }
 }
+/* The cache partitions (X:, Z:) only hold copies a game can make again. Copies written by older
+ * runtimes may be wrong (before overwrite-and-extend kept its bytes, Forza's cabs came out as zeros,
+ * and the game trusts what it finds), so they are emptied once whenever this number changes. */
+#define CACHE_FORMAT 2
+static int rm_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
+    (void)st; (void)flag;
+    if (ftw->level > 0) remove(path);
+    return 0;
+}
+static void cache_check(void) {
+    if (!*saves_dir) return;
+    char mark[700], want[16];
+    snprintf(mark, sizeof mark, "%s/.cache-format", saves_dir);
+    snprintf(want, sizeof want, "%d\n", CACHE_FORMAT);
+    char have[16] = "";
+    FILE *f = fopen(mark, "r");
+    if (f) { if (!fgets(have, sizeof have, f)) have[0] = 0; fclose(f); }
+    if (!strcmp(have, want)) return;
+    const char drives[] = "XZ";
+    for (const char *d = drives; *d; d++) {
+        char dir[700];
+        snprintf(dir, sizeof dir, "%s/%c", saves_dir, *d);
+        struct stat st;
+        if (!stat(dir, &st) && S_ISDIR(st.st_mode)) { nftw(dir, rm_entry, 16, FTW_DEPTH | FTW_PHYS); rt_log("files: cache drive %c: emptied (cache format %d)", *d, CACHE_FORMAT); }
+    }
+    mkdir(saves_dir, 0755);
+    f = fopen(mark, "w");
+    if (f) { fputs(want, f); fclose(f); }
+}
 static void dash_stubs(void) {
     static int done;
     if (done) return;
     done = 1;
+    cache_check();
     dash_stub("xboxdash.xbe");
     dash_stub("XODash/xonlinedash.xbe");
 }

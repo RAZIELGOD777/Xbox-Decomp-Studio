@@ -2,6 +2,7 @@ mod builder;
 mod config;
 mod ghidra;
 mod kernel;
+mod play;
 mod project;
 mod rust;
 mod syntax;
@@ -76,6 +77,30 @@ fn main() -> eframe::Result<()> {
         match builder::build_lang(&dir, lang, &tx, Arc::new(AtomicBool::new(false))) {
             Ok(r) => {
                 println!("{} of {} functions compile; {} failed; {:.0} s", r.ok, r.total, r.failed.len(), r.seconds);
+                std::process::exit(0)
+            }
+            Err(e) => { eprintln!("{}", e); std::process::exit(1) }
+        }
+    }
+
+    // --play <game> [seconds]: run the game on the native runtime and print its report
+    if let Some((i, g)) = arg_after(&args, "--play") {
+        let s = config::Settings::load();
+        let game = project::Game::load(&g).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1) });
+        let secs = args.get(i + 2).and_then(|x| x.parse().ok()).unwrap_or(20);
+        let xbe = xiso::read_game_xbe(&g).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1) });
+        let pd = game.project_dir(&s.projects_dir);
+        let pd = project::Project::exported(&pd).then_some(pd);
+        match play::play(&g, &xbe, game.info.title_id, secs, pd.as_deref(), Arc::new(AtomicBool::new(false)), |m| println!("{m}")) {
+            Ok(r) => {
+                println!("{} — {}", game.info.title, r.headline());
+                if r.status == "crashed" { println!("  {}", r.detail); }
+                println!("  {} kernel functions used ({} calls), {} files opened, {} threads, {} bytes of GPU commands",
+                    r.kernel_calls.len(), r.kernel_calls_total, r.files.iter().filter(|f| f.found).count(), r.threads, r.hardware.gpu_command_bytes);
+                let m = r.missing();
+                if !m.is_empty() { println!("  not written yet: {}", m.join(", ")); }
+                for h in r.hot.iter().take(5) { println!("  hot {} {:5.1}% {}", h.eip, h.share * 100.0, h.function); }
+                println!("  log: {}", r.log.display());
                 std::process::exit(0)
             }
             Err(e) => { eprintln!("{}", e); std::process::exit(1) }

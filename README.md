@@ -12,6 +12,9 @@ It is written in Rust with egui.
   When a game exists both as a folder and as an ISO, it appears as one tile.
 - **Game page**: shows the title, title ID, region, XDK version, sections, XDK libraries and the
   `xboxkrnl.exe` kernel calls the game imports, by name.
+- **Play**: runs the game on Xbox Studio's own native runtime (`runtime/`, no emulator) for a time you choose,
+  then shows how far it got: kernel functions used, files opened, threads, GPU commands sent, where the code
+  spends its time (named after the decompiled functions), and the last things it did. See *Native runtime* below.
 - **Decompile & Build** (one button):
   1. Turns the XBE into a standard PE (`game.exe`).
   2. Gives it an import table for `xboxkrnl.exe`, so Ghidra names every kernel call
@@ -34,7 +37,8 @@ It is written in Rust with egui.
 ## Requirements
 
 - Ghidra 11 or later (set its folder in Settings; it is detected automatically when possible)
-- GCC with 32-bit support (`gcc -m32`, `g++ -m32`) for the Build step
+- GCC with 32-bit support (`gcc -m32`, `g++ -m32`) for the Build step and for Play
+  (Arch: `lib32-glibc lib32-gcc-libs`; Debian/Ubuntu: `gcc-multilib`; Fedora: `glibc-devel.i686 libgcc.i686`)
 - For Rust: clang, c2rust (`cargo install --git https://github.com/immunant/c2rust c2rust`) and Rust stable
 
 ## Command line
@@ -44,7 +48,27 @@ xbox-studio --info <game folder | .iso | .xbe>
 xbox-studio --to-pe <game> out.exe
 xbox-studio --decompile <game> [project dir]
 xbox-studio --build <project dir> [c|cpp|rust]
+xbox-studio --play <game> [seconds]
 ```
+
+## Native runtime
+
+The Xbox has a Pentium III, so its game code is ordinary 32-bit x86. The runtime (`runtime/*.c`, written from
+scratch for this project) runs that code directly on your PC instead of emulating a CPU:
+
+- **Loader**: maps the XBE at its own address (0x10000 and up) in a 32-bit Linux process, sets up TLS and
+  each thread's processor block (`fs`), and points the game's kernel imports at our functions.
+- **Kernel**: our own versions of about 200 `xboxkrnl.exe` functions: memory, threads, events, semaphores,
+  timers and DPCs, critical sections, files, devices, strings, settings. Console key exports are all zeros.
+- **Drives**: `D:` is the game folder or its `.iso` (read in place); `E:`, `T:`, `U:`, `Z:` are folders under
+  `~/.local/share/xbox-studio/saves/<title ID>`.
+- **Hardware**: the GPU and audio register windows exist as memory; port I/O and privileged instructions
+  (`out`, `wbinvd`, …) are acted out; a minimal stand-in answers the GPU (FIFO idle, commands consumed,
+  interrupt bits cleared on write).
+
+Status: all 8 test games load and run their start-up code; 7 of 8 run for the full test without crashing,
+and several reach their render loops (tens of MB of GPU commands). Graphics (NV2A) and sound are the next
+milestones, so nothing is shown on screen yet.
 
 ## Build
 

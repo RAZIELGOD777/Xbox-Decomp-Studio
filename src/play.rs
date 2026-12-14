@@ -1,0 +1,174 @@
+//! Play: run a game on Xbox Studio's own native runtime (runtime/*.c, built into the studio).
+//! The runtime loads the XBE into this PC's memory and runs its x86 code directly, with our own
+//! kernel underneath; no emulator. It stops after a time limit and writes a report of how far the
+//! game got: kernel calls, files, where the code spends its time, what it sent the graphics chip.
+
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+const SOURCES: &[(&str, &str)] = &[
+    ("main.c", include_str!("../runtime/main.c")),
+    ("kernel.c", include_str!("../runtime/kernel.c")),
+    ("disc.c", include_str!("../runtime/disc.c")),
+    ("xbox.h", include_str!("../runtime/xbox.h")),
+    ("kernel_table.h", include_str!("../runtime/kernel_table.h")),
+];
+
+/// how the runtime is compiled: 32-bit like the Xbox; our code below 0xC0000000 is the game's;
+/// the game calls in with a 4-byte aligned stack, so our functions realign it
+const CFLAGS: &[&str] = &["-m32", "-O2", "-g", "-std=gnu17", "-w", "-pthread", "-no-pie", "-mstackrealign",
+                          "-Wl,-Ttext-segment=0xC0000000"];
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Call { pub name: String, pub count: u64, pub implemented: bool }
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct FileHit { pub path: String, pub found: bool, pub opens: u32 }
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Hot { pub eip: String, pub share: f64, #[serde(default)] pub function: String }
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Hardware {
+    #[serde(default)] pub gpu_words_written: u64,
+    #[serde(default)] pub apu_words_written: u64,
+    #[serde(default)] pub port_writes: u64,
+    #[serde(default)] pub gpu_command_bytes: u64,
+}
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct PlayReport {
+    #[serde(default)] pub title: String,
+    pub status: String,
+    pub detail: String,
+    pub seconds: f64,
+    pub threads: u32,
+    #[serde(default)] pub kernel_calls_total: u64,
+    #[serde(default)] pub kernel_calls: Vec<Call>,
+    #[serde(default)] pub files: Vec<FileHit>,
+    #[serde(default)] pub hot: Vec<Hot>,
+    #[serde(default)] pub hardware: Hardware,
+    #[serde(skip)] pub log: PathBuf,
+    #[serde(skip)] pub tail: Vec<String>,
+}
+
+impl PlayReport {
+    /// one line for the card's headline
+    pub fn headline(&self) -> String {
+        match self.status.as_str() {
+            "running" => format!("Still running after {:.0} s", self.seconds),
+            "exited" => format!("Stopped after {:.1} s: {}", self.seconds, self.detail),
+            "crashed" => format!("Crashed after {:.1} s", self.seconds),
+            s => format!("{s}: {}", self.detail),
+        }
+    }
+    pub fn missing(&self) -> Vec<&str> {
+        self.kernel_calls.iter().filter(|c| !c.implemented).map(|c| c.name.as_str()).collect()
+    }
+}
+
+fn data_dir() -> PathBuf {
+    dirs_next::data_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("xbox-studio")
+}
+
+fn fnv(parts: &[(&str, &str)]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (n, s) in parts {
+        for b in n.bytes().chain(s.bytes()) { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    }
+    h
+}
+
+/// the runtime program, built from the sources inside the studio the first time (and after updates)
+pub fn runtime_binary(log: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
+    let dir = data_dir().join("runtime").join(format!("{:016x}", fnv(SOURCES) ^ fnv(&[("flags", &CFLAGS.join(" "))])));
+    let bin = dir.join("xbox-runtime");
+    if bin.exists() { return Ok(bin); }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for (n, s) in SOURCES { std::fs::write(dir.join(n), s).map_err(|e| e.to_string())?; }
+    log("Building the Xbox runtime (once)…".into());
+    let out = Command::new("gcc")
+        .current_dir(&dir)
+        .args(CFLAGS)
+        .args(["main.c", "kernel.c", "disc.c", "-o", "xbox-runtime.new"])
+        .output()
+        .map_err(|e| format!("could not run gcc: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let hint = if err.contains("cannot find") || err.contains("bits/") || err.contains("crt1") || err.contains("-lgcc") {
+            "\n\nThe runtime is a 32-bit program, like the Xbox's own code: install 32-bit gcc support \
+             (Arch: lib32-glibc lib32-gcc-libs; Debian/Ubuntu: gcc-multilib; Fedora: glibc-devel.i686 libgcc.i686)."
+        } else { "" };
+        return Err(format!("building the runtime failed:\n{}{hint}", err.lines().take(12).collect::<Vec<_>>().join("\n")));
+    }
+    std::fs::rename(dir.join("xbox-runtime.new"), &bin).map_err(|e| e.to_string())?;
+    Ok(bin)
+}
+
+/// hot code addresses → the decompiled function they are in (from the project's functions.json)
+fn name_hot(hot: &mut [Hot], project: Option<&Path>) {
+    let Some(p) = project else { return };
+    let Ok(text) = std::fs::read_to_string(p.join("export").join("functions.json")) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let list = v.as_array().cloned().or_else(|| v.get("functions").and_then(|f| f.as_array().cloned())).unwrap_or_default();
+    let mut fs: Vec<(u64, u64, String)> = list.iter().filter_map(|f| {
+        let a = f.get("address").or_else(|| f.get("entry"))?;
+        let a = match a { serde_json::Value::String(s) => u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()?, x => x.as_u64()? };
+        Some((a, f.get("size").and_then(|s| s.as_u64()).unwrap_or(0), f.get("name")?.as_str()?.to_string()))
+    }).collect();
+    fs.sort();
+    for h in hot.iter_mut() {
+        let Ok(e) = u64::from_str_radix(h.eip.trim_start_matches("0x"), 16) else { continue };
+        let i = fs.partition_point(|f| f.0 <= e);
+        if i > 0 {
+            let (a, s, n) = &fs[i - 1];
+            if s == &0 || e < a + s { h.function = format!("{n}+0x{:X}", e - a); }
+        }
+    }
+}
+
+/// Run `game` (folder, .iso or .xbe) for `seconds`. `xbe` is the game's default.xbe; `title_id` names
+/// its save folder; `project` (if decompiled) names the hot spots.
+pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Option<&Path>,
+            cancel: Arc<AtomicBool>, mut log: impl FnMut(String)) -> Result<PlayReport, String> {
+    let bin = runtime_binary(&mut log)?;
+    let run = data_dir().join("play").join(format!("{title_id:08X}"));
+    std::fs::create_dir_all(&run).map_err(|e| e.to_string())?;
+    let xbe_path = run.join("default.xbe");
+    std::fs::write(&xbe_path, xbe).map_err(|e| e.to_string())?;
+    let saves = data_dir().join("saves").join(format!("{title_id:08X}"));
+    std::fs::create_dir_all(&saves).map_err(|e| e.to_string())?;
+    let report = run.join("report.json");
+    let logf = run.join("run.log");
+    let _ = std::fs::remove_file(&report);
+    log(format!("Playing on the native runtime for {seconds} s…"));
+    let mut child = Command::new(&bin)
+        .arg("--xbe").arg(&xbe_path)
+        .arg("--game").arg(game)
+        .arg("--seconds").arg(seconds.to_string())
+        .arg("--report").arg(&report)
+        .arg("--log").arg(&logf)
+        .arg("--saves").arg(&saves)
+        .stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map_err(|e| format!("could not start the runtime: {e}"))?;
+    // the runtime stops itself at the time limit; this is the backstop, and Cancel
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds as u64 + 20);
+    loop {
+        if let Ok(Some(_)) = child.try_wait() { break; }
+        if cancel.load(Ordering::Relaxed) || std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let text = std::fs::read_to_string(&report)
+        .map_err(|_| format!("the runtime stopped without a report (log: {})", logf.display()))?;
+    let mut r: PlayReport = serde_json::from_str(&text).map_err(|e| format!("report: {e}"))?;
+    name_hot(&mut r.hot, project);
+    r.log = logf.clone();
+    let all = std::fs::read_to_string(&logf).unwrap_or_default();
+    r.tail = all.lines().filter(|l| !l.contains("(first call)")).rev().take(14).map(|s| s.to_string()).collect::<Vec<_>>();
+    r.tail.reverse();
+    Ok(r)
+}

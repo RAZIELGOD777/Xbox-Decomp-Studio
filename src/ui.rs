@@ -182,6 +182,12 @@ pub struct App {
     note_for: Option<String>,
     toast: Option<(String, Instant, bool)>,
     lang: Lang,
+    // play on the native runtime
+    play_rx: Option<Receiver<Result<crate::play::PlayReport, String>>>,
+    play_for: Option<PathBuf>,
+    play_report: Option<(PathBuf, Result<crate::play::PlayReport, String>)>,
+    play_secs: u32,
+    play_cancel: Arc<AtomicBool>,
 }
 
 impl App {
@@ -197,6 +203,7 @@ impl App {
             strsym: None, str_filter: String::new(), str_symbols: false,
             hex: None, hex_section: None, hex_goto: String::new(), hex_scroll: None,
             notes: Default::default(), note_draft: String::new(), note_for: None, toast: None, lang: Lang::C,
+            play_rx: None, play_for: None, play_report: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
         };
         a.scan();
         a
@@ -576,7 +583,11 @@ impl App {
         let x = &g.info;
         let dir = g.project_dir(&self.s.projects_dir);
         let exported = self.states.get(&g.path).map(|s| s.exported).unwrap_or(false);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(y) = std::env::var("XBOXSTUDIO_SCROLL").ok().and_then(|s| s.parse::<f32>().ok()) { sa = sa.vertical_scroll_offset(y); }
+        let page_w = ui.available_width();
+        sa.show(ui, |ui| {
+            ui.set_max_width(page_w - 14.0);
             // hero
             let hero = card().fill(BG_CARD).inner_margin(Margin::same(24));
             hero.show(ui, |ui| {
@@ -608,6 +619,18 @@ impl App {
                         ui.label(RichText::new(g.path.to_string_lossy()).size(12.0).color(TEXT_DIM.gamma_multiply(0.7)));
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
+                            let playing = self.play_rx.is_some();
+                            if ui.add_enabled(!playing, big_button("▶  Play", LIME, !playing))
+                                .on_hover_text("Run the game on Xbox Studio's own runtime (no emulator) and report how far it gets").clicked() {
+                                self.start_play(i);
+                            }
+                            egui::ComboBox::from_id_salt("play_secs").width(64.0).selected_text(format!("{} s", self.play_secs)).show_ui(ui, |ui| {
+                                for s in [10u32, 20, 60, 300] { ui.selectable_value(&mut self.play_secs, s, format!("{s} s")); }
+                            });
+                            ui.label(RichText::new("native runtime · no emulator").size(12.0).color(TEXT_DIM));
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
                             let busy = self.busy();
                             let label = if exported { "⚡  Decompile again" } else { "⚡  Decompile & Build" };
                             if ui.add_enabled(!busy && config::headless(&self.s.ghidra_dir).is_some(), big_button(label, GREEN, !busy)).clicked() {
@@ -637,7 +660,7 @@ impl App {
                             }
                         });
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.add(ghost_button("📁  Disc files")).clicked() { self.page = Page::Files; }
                             if ui.add(ghost_button("🔢  Hex")).clicked() { self.page = Page::Hex; }
                             if ui.add(ghost_button("💾  Save XBE…")).clicked() { self.save_xbe(false); }
@@ -676,6 +699,7 @@ impl App {
                 });
             });
             ui.add_space(16.0);
+            self.play_card(ui, &g);
             if let Some(st) = self.states.get(&g.path) {
                 if st.exported {
                     ui.horizontal(|ui| {
@@ -1016,7 +1040,7 @@ impl App {
     }
 
     /// XBOXSTUDIO_SHOT=<file.ppm> [XBOXSTUDIO_PAGE=game|code|build|settings, XBOXSTUDIO_GAME=<title part>,
-    /// XBOXSTUDIO_FUNC=<name>]: save a screenshot once the games are read, then close
+    /// XBOXSTUDIO_FUNC=<name>, XBOXSTUDIO_PLAY=<seconds>]: save a screenshot once the games are read, then close
     fn self_shot(&mut self, ctx: &egui::Context) {
         let Ok(out) = std::env::var("XBOXSTUDIO_SHOT") else { return };
         ctx.request_repaint();
@@ -1038,6 +1062,14 @@ impl App {
                 _ => {}
             }
             if let Ok(f) = std::env::var("XBOXSTUDIO_FUNC") { self.open_function(&f); }
+            // XBOXSTUDIO_PLAY=<seconds>: press Play, and take the picture once the run is over
+            if let (Ok(s), Some(i)) = (std::env::var("XBOXSTUDIO_PLAY"), self.sel) {
+                self.play_secs = s.parse().unwrap_or(10);
+                self.start_play(i);
+            }
+        }
+        if self.shot_frames == 39 && (self.play_rx.is_some() || self.play_report.is_none() && std::env::var("XBOXSTUDIO_PLAY").is_ok()) {
+            self.shot_frames = 38;
         }
         if self.shot_frames == 40 { ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default())); }
         let shots: Vec<Arc<egui::ColorImage>> = ctx.input(|i| i.raw.events.iter().filter_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }).collect());
@@ -1103,6 +1135,14 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
         self.poll(ctx);
         self.poll_extra(ctx);
+        // XBOXSTUDIO_COPYTEST=<text>: put text on the clipboard once (for testing copy on this desktop)
+        if let Ok(t) = std::env::var("XBOXSTUDIO_COPYTEST") {
+            if self.shot_frames == 0 && self.t_start.elapsed().as_secs_f32() > 1.5 && self.toast.is_none() {
+                ctx.copy_text(t.clone());
+                self.toast = Some(("copied".into(), Instant::now(), false));
+            }
+            ctx.request_repaint();
+        }
         self.self_shot(ctx);
         self.toast_ui(ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
@@ -1184,7 +1224,113 @@ impl App {
         });
     }
 
+    fn start_play(&mut self, i: usize) {
+        if self.play_rx.is_some() { return; }
+        let g = self.games[i].clone();
+        let xbe = match crate::xiso::read_game_xbe(&g.path) { Ok(x) => x, Err(e) => { self.say(&format!("Play: {e}"), true); return; } };
+        let dir = g.project_dir(&self.s.projects_dir);
+        let project = Project::exported(&dir).then_some(dir);
+        let secs = self.play_secs;
+        let (tx, rx) = channel();
+        self.play_rx = Some(rx);
+        self.play_for = Some(g.path.clone());
+        self.play_report = None;
+        self.play_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.play_cancel.clone();
+        self.log.push(format!("── Play {} ({} s) ──", g.info.title, secs));
+        std::thread::spawn(move || {
+            let r = crate::play::play(&g.path, &xbe, g.info.title_id, secs, project.as_deref(), cancel, |_| {});
+            let _ = tx.send(r);
+        });
+    }
+
+    /// the result of Play: how far the game got on the native runtime
+    fn play_card(&mut self, ui: &mut egui::Ui, g: &Game) {
+        let running = self.play_rx.is_some() && self.play_for.as_ref() == Some(&g.path);
+        let Some((path, r)) = &self.play_report else {
+            if running {
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(bold(format!("Running {} on the native runtime…", g.info.title), 17.0).color(TEXT));
+                        if ui.small_button("Stop").clicked() { self.play_cancel.store(true, Ordering::Relaxed); }
+                    });
+                    ui.label(RichText::new(format!("It stops by itself after {} s and reports how far it got. (Graphics and sound are not shown yet: \
+                        this is the loader and kernel milestone.)", self.play_secs)).color(TEXT_DIM));
+                });
+                ui.add_space(16.0);
+            }
+            return;
+        };
+        if path != &g.path { return; }
+        let r = r.clone();
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match &r {
+                Err(e) => {
+                    ui.label(bold("Play failed", 19.0).color(RED));
+                    ui.label(RichText::new(e).color(TEXT));
+                }
+                Ok(r) => {
+                    let col = match r.status.as_str() { "running" => GREEN, "exited" => AMBER, _ => RED };
+                    ui.horizontal(|ui| {
+                        ui.label(bold("▶  Native run", 19.0).color(TEXT));
+                        chip(ui, &r.status.to_uppercase(), col);
+                        ui.label(RichText::new(r.headline()).size(15.0).color(col));
+                    });
+                    if r.status != "running" { ui.label(RichText::new(&r.detail).color(TEXT_DIM)); }
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        stat(ui, "kernel functions used", &r.kernel_calls.len().to_string(), GREEN);
+                        stat(ui, "files opened", &r.files.iter().filter(|f| f.found).count().to_string(), LIME);
+                        stat(ui, "threads", &r.threads.to_string(), TEXT);
+                        stat(ui, "GPU commands", &fmt_size(r.hardware.gpu_command_bytes), if r.hardware.gpu_command_bytes > 0 { GREEN } else { TEXT_DIM });
+                        let m = r.missing();
+                        stat(ui, "kernel calls still to write", &m.len().to_string(), if m.is_empty() { GREEN } else { AMBER });
+                    });
+                    ui.add_space(8.0);
+                    ui.columns(2, |cols| {
+                        cols[0].label(bold("Where the code spends its time", 14.0).color(TEXT));
+                        for h in r.hot.iter().take(6) {
+                            cols[0].add(egui::Label::new(RichText::new(format!("{}  {:5.1}%  {}", h.eip, h.share * 100.0, h.function)).monospace().size(12.0).color(TEXT_DIM)).truncate());
+                        }
+                        let m = r.missing();
+                        if !m.is_empty() {
+                            cols[0].add(egui::Label::new(RichText::new(format!("Not written yet: {}", m.join(", "))).size(12.0).color(AMBER)).wrap());
+                        }
+                        cols[1].label(bold("Last things it did", 14.0).color(TEXT));
+                        for l in r.tail.iter().rev().take(8).rev() {
+                            cols[1].add(egui::Label::new(RichText::new(l).monospace().size(11.0).color(TEXT_DIM)).truncate()).on_hover_text(l);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add(ghost_button("📜  Full log")).clicked() { let _ = std::process::Command::new("xdg-open").arg(&r.log).spawn(); }
+                        if ui.add(ghost_button("📂  Saves")).on_hover_text("The game's hard disk (E:, T:, U:, Z:) on this PC").clicked() {
+                            if let Some(d) = r.log.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+                                let _ = std::process::Command::new("xdg-open").arg(d.join("saves").join(format!("{:08X}", g.info.title_id))).spawn();
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        ui.add_space(16.0);
+    }
+
     fn poll_extra(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.play_rx {
+            if let Ok(r) = rx.try_recv() {
+                let p = self.play_for.clone().unwrap_or_default();
+                match &r {
+                    Ok(r) => { let m = r.headline(); self.log.push(format!("Play: {m}")); self.say(&m, r.status == "crashed"); }
+                    Err(e) => { self.log.push(format!("Play failed: {e}")); self.say("Play failed", true); }
+                }
+                self.play_report = Some((p, r));
+                self.play_rx = None;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         if let Some(rx) = &self.extract_rx {
             let mut fin = None;
             while let Ok((a, b, r)) = rx.try_recv() { if let Some(r) = r { fin = Some(r) } else { self.extract_prog = (a, b) } }

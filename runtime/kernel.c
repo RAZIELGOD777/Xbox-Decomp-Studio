@@ -1142,7 +1142,9 @@ K(AvSetDisplayMode) {
 }
 K(AvSendTVEncoderOption) {
     /* (RegisterBase, Option, Param, Result*): asked what the TV can do: NTSC-M 60 Hz on HDTV pack */
-    if (a[3]) U32(a[3]) = 0x00400100 | 0x06;
+    if (!a[3]) return 0;
+    if (a[1] == 0xF) U32(a[3]) = gpu_stat(1) & 1;   /* the field being shown: odd/even, one per vertical blank */
+    else U32(a[3]) = 0x00400100 | 0x06;
     return 0;
 }
 

@@ -58,8 +58,10 @@ scratch for this project) runs that code directly on your PC instead of emulatin
 
 - **Loader**: maps the XBE at its own address (0x10000 and up) in a 32-bit Linux process, sets up TLS and
   each thread's processor block (`fs`), and points the game's kernel imports at our functions.
-- **Kernel**: our own versions of about 210 `xboxkrnl.exe` functions: memory (physical memory by page,
-  including the exact address ranges some games ask for), threads, events, semaphores, timers and DPCs,
+- **Kernel**: our own versions of about 210 `xboxkrnl.exe` functions: memory (the console's 64 MB by page:
+  contiguous memory in the exact address ranges some games ask for, and virtual memory and the pool
+  backed by the same pages, so physical addresses are real and a game gets no more memory than it
+  would on the console), threads, events, semaphores, timers and DPCs,
   user APCs (I/O completion routines), critical sections, files, devices, strings, settings, and the
   SHA-1/HMAC/RC4 helpers (written from the public specs). Console key exports are all zeros.
 - **One CPU**: like the Xbox, only one game thread runs at a time (5 ms time slices; waits hand the CPU
@@ -70,21 +72,27 @@ scratch for this project) runs that code directly on your PC instead of emulatin
   instance memory, releases semaphores and fences, writes visibility-test reports, handles software
   methods, clears the screen, raises 60 Hz vertical blank interrupts and calls the game's GPU interrupt
   handler. It does not draw triangles yet. The last finished frame is saved and shown on the Play card.
-- **Audio stand-in**: the AC97 codec reports ready, the APU's 48 kHz sample counter runs, and the DSPs'
-  command mailbox is acknowledged, so DirectSound starts. No sound is played yet.
+- **Audio processor** (`apu.c`): the AC97 codec reports ready and the DSPs' command mailbox is answered,
+  so DirectSound starts. The voice processor's commands are decoded into per-voice records as on the
+  hardware; stream voices play through their scatter lists in real time and notify the driver as each
+  list finishes (movies pace themselves on this), and voices that stop report "idle" through the front
+  end's trap. No sound comes out yet: the samples are not mixed.
+- **Video overlay**: movie frames queued on the overlay are taken at vertical blank, and the TV field
+  (odd/even) is reported, which movie players wait on.
 - **Port I/O and privileged instructions** (`out`, `wbinvd`, …) are acted out; device registers whose
   bits clear when written with 1 behave that way.
 
-Status (15-second runs): all 8 test games run without crashing, and 7 of 8 reach their render loops.
-Forza Motorsport finishes ~1,200 frames a second (no drawing), Close Combat ~1,400, Corvette ~45,
-JSRF, Black and 007 ~8, Halo loads its first map and draws 40 frames. Army Men waits for its intro
-movie, which needs the APU voice processor. Next milestones: the APU voice processor (sound, and the
-games whose timing hangs on it), then drawing (NV2A).
+Status (15-second runs): all 8 test games run without crashing and all 8 reach their render loops.
+Forza Motorsport finishes ~1,200 frames a second (no drawing), Close Combat ~1,400, Army Men (after
+its intro movies) ~140, Black (after its movie) ~110, Corvette ~60, Halo ~30, JSRF and 007 ~8.
+Next milestones: mixing the voices into real sound, then drawing (NV2A).
 
 Debugging aids (environment variables for `runtime/`): `XR_PROBE=addr,…` logs registers each time the
 game reaches an address (`XR_PROBE_SKIP=n` skips the first n), `XR_TRACE_IO=n` logs file opens, reads
-and writes, `XR_FIFO_TRACE=n` logs command-buffer jumps, `XR_TRACE_METHODS=n` logs GPU methods, and the
-end of every run lists each thread with the kernel call it is in.
+and writes, `XR_FIFO_TRACE=n` logs command-buffer jumps, `XR_TRACE_METHODS=n` logs GPU methods, `XR_TRACE_APU=n`
+logs audio processor commands, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
+memory at the end (`addr:off` follows a pointer), `XR_PROBE_STR=1` shows the text probe registers point
+to, and the end of every run lists each thread with the kernel call it is in.
 
 ## Build
 

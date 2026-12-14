@@ -191,6 +191,8 @@ pub struct App {
     play_live: Option<(PathBuf, Option<egui::TextureHandle>, u32)>,
     /// the gamepad as the game window's keyboard holds it
     play_keys: Arc<std::sync::Mutex<crate::play::Pad>>,
+    /// fetching a community map of names: for which title, and the result
+    names_rx: Option<(u32, std::sync::mpsc::Receiver<Result<usize, String>>)>,
     play_secs: u32,
     play_cancel: Arc<AtomicBool>,
 }
@@ -208,7 +210,7 @@ impl App {
             strsym: None, str_filter: String::new(), str_symbols: false,
             hex: None, hex_section: None, hex_goto: String::new(), hex_scroll: None,
             notes: Default::default(), note_draft: String::new(), note_for: None, toast: None, lang: Lang::C,
-            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
+            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), names_rx: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
         };
         a.scan();
         a
@@ -705,6 +707,7 @@ impl App {
             });
             ui.add_space(16.0);
             self.play_card(ui, &g);
+            self.names_card(ui, &g);
             if let Some(st) = self.states.get(&g.path) {
                 if st.exported {
                     ui.horizontal(|ui| {
@@ -1195,6 +1198,61 @@ impl eframe::App for App {
 
 // ---- the extra pages: disc files, strings & symbols, hex inspector, Ghidra pipeline -----------------------
 impl App {
+    /// Names from community projects for this executable (symbols.rs): fetch them, see where from
+    fn names_card(&mut self, ui: &mut egui::Ui, g: &Game) {
+        let (t, e) = (g.info.title_id, g.info.entry);
+        if let Some((id, rx)) = &self.names_rx {
+            if let Ok(r) = rx.try_recv() {
+                let id = *id;
+                self.names_rx = None;
+                match r {
+                    Ok(n) => {
+                        self.say(&format!("{n} names for {} from {}", g.info.title, crate::symbols::source(id).unwrap_or_default()), false);
+                        if let Some(dir) = self.project.as_ref().map(|p| p.dir.clone()) { self.open_project(&dir); }
+                    }
+                    Err(err) => self.say(&format!("Names: {err}"), true),
+                }
+            }
+        }
+        let known = crate::symbols::known(t, e);
+        let links: Vec<_> = crate::symbols::LINKS.iter().filter(|l| l.0 == t).collect();
+        let have = crate::symbols::load(t).len();
+        if known.is_none() && links.is_empty() && have == 0 { return; }
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(bold("Names from community projects", 17.0).color(TEXT));
+            if have > 0 {
+                ui.label(RichText::new(format!("{have} names for this executable, from {}. They name functions in the decompiled code \
+                    and Play's hot spots.", crate::symbols::source(t).unwrap_or_else(|| "your file in the symbols folder".into()))).color(TEXT_DIM));
+            } else if let Some(k) = known {
+                ui.label(RichText::new(format!("{} publishes a map of this exact executable ({} licence): where its Direct3D, sound, \
+                    controller, movie and game functions are.", k.project, k.license)).color(TEXT_DIM));
+            }
+            ui.horizontal(|ui| {
+                if known.is_some() {
+                    let busy = self.names_rx.is_some();
+                    if ui.add_enabled(!busy, ghost_button(if have > 0 { "Fetch names again" } else { "Get names" })).clicked() {
+                        let (tx, rx) = channel();
+                        self.names_rx = Some((t, rx));
+                        std::thread::spawn(move || { let _ = tx.send(crate::symbols::fetch(t, e)); });
+                    }
+                    if busy { ui.spinner(); }
+                }
+                if ui.add(ghost_button("Symbols folder")).clicked() {
+                    let _ = std::fs::create_dir_all(crate::symbols::dir());
+                    let _ = std::process::Command::new("xdg-open").arg(crate::symbols::dir()).spawn();
+                }
+            });
+            for (_, repo, what) in links {
+                ui.horizontal(|ui| {
+                    ui.hyperlink_to(RichText::new(*repo).color(GREEN), format!("https://github.com/{repo}"));
+                    ui.label(RichText::new(*what).color(TEXT_DIM));
+                });
+            }
+        });
+        ui.add_space(16.0);
+    }
+
     fn say(&mut self, m: &str, err: bool) {
         self.log.push(m.to_string());
         self.toast = Some((m.to_string(), Instant::now(), err));

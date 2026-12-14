@@ -111,21 +111,53 @@ pub struct Project {
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub functions: Vec<Function>,
+    /// names from a community map of this executable (see symbols.rs), by address
+    pub names: Vec<(u32, String)>,
 }
 
 impl Project {
     pub fn exported(dir: &Path) -> bool { dir.join("export").join("functions.json").is_file() }
     pub fn load(dir: &Path) -> Project {
-        let manifest = fs::read_to_string(dir.join("project.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let manifest: Manifest = fs::read_to_string(dir.join("project.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let mut functions: Vec<Function> = fs::read_to_string(dir.join("export").join("functions.json")).ok()
             .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         functions.retain(|f| !f.is_external);
-        Project { dir: dir.to_path_buf(), manifest, functions }
+        let names = crate::symbols::title_id_from_text(&manifest.title_id).map(crate::symbols::load).unwrap_or_default();
+        for f in functions.iter_mut() {
+            if f.name.starts_with("FUN_") {
+                let Ok(a) = u32::from_str_radix(f.address.trim_start_matches("0x"), 16) else { continue };
+                if let Ok(i) = names.binary_search_by_key(&a, |n| n.0) { f.name = names[i].1.clone(); }
+            } else if let Some(t) = f.name.strip_prefix("thunk_FUN_") {   /* a jump to a named function */
+                let Ok(a) = u32::from_str_radix(t, 16) else { continue };
+                if let Ok(i) = names.binary_search_by_key(&a, |n| n.0) { f.name = format!("thunk_{}", names[i].1); }
+            }
+        }
+        Project { dir: dir.to_path_buf(), manifest, functions, names }
     }
     pub fn c_of(&self, f: &Function) -> String {
         if f.c_file.is_empty() { return format!("/* {} at {} was not decompiled */", f.name, f.address); }
-        fs::read_to_string(self.dir.join("export").join("decompiled").join(&f.c_file))
-            .unwrap_or_else(|_| format!("/* {} not found */", f.c_file))
+        let c = fs::read_to_string(self.dir.join("export").join("decompiled").join(&f.c_file))
+            .unwrap_or_else(|_| format!("/* {} not found */", f.c_file));
+        self.with_names(&c)
+    }
+    /// Ghidra's FUN_xxxxxxxx / DAT_xxxxxxxx replaced by the community map's names, where it has one
+    pub fn with_names(&self, text: &str) -> String {
+        if self.names.is_empty() { return text.to_string(); }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(i) = rest.find(|c| c == 'F' || c == 'D') {
+            out.push_str(&rest[..i]);
+            let t = &rest[i..];
+            let hit = ["FUN_", "DAT_"].iter().find(|p| t.starts_with(**p)).and_then(|_| {
+                let h = t.get(4..12)?;
+                let a = u32::from_str_radix(h, 16).ok()?;
+                let i = self.names.binary_search_by_key(&a, |n| n.0).ok()?;
+                Some(&self.names[i].1)
+            });
+            match hit { Some(n) => { out.push_str(n); rest = &t[12..]; } None => { out.push_str(&t[..1]); rest = &t[1..]; } }
+        }
+        out.push_str(rest);
+        out
     }
     pub fn asm_of(&self, f: &Function) -> String {
         if f.asm_file.is_empty() { return format!("; no disassembly for {}", f.name); }

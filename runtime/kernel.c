@@ -145,18 +145,49 @@ static int back_run(u32 va, u32 np, u32 pp) {
     backed_pages += np;
     return 1;
 }
+/* Past the console's 64 MB: overflow pages from a second memory of the same size, mapped at the
+ * virtual address and its aliases like the rest, so the GPU still finds them. The console's games fit
+ * in 64 MB; here some don't quite (Black's second movie), as our kernel and libraries' use of memory
+ * differs. Contiguous (physical) allocations never use these. XR_STRICT_MEMORY=1 turns this off. */
+#define OPAGES 16384
+static int over_fd = -1;
+static u8 opage[OPAGES];
+static u16 ovpt[(VPT_END - VPT_BASE) >> 12];
+static u32 over_pages;
+static int over_back(u32 p) {
+    if (getenv("XR_STRICT_MEMORY")) return 0;
+    if (over_fd < 0) {
+        over_fd = memfd_create("xbox-overflow", 0);
+        if (over_fd < 0 || ftruncate(over_fd, (off_t)OPAGES << 12)) { over_fd = -1; return 0; }
+    }
+    u32 q = 0;
+    while (q < OPAGES && opage[q]) q++;
+    if (q == OPAGES) return 0;
+    u32 va = p << 12;
+    if (mmap(P(va), 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED | MAP_FIXED, over_fd, (off_t)q << 12) == MAP_FAILED) return 0;
+    if (va + 0x1000 <= ALIAS_END) {
+        mmap(P(0x80000000u + va), 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, over_fd, (off_t)q << 12);
+        mmap(P(0xF0000000u + va), 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, over_fd, (off_t)q << 12);
+    }
+    memset(P(va), 0, 0x1000);
+    opage[q] = 1;
+    ovpt[p - (VPT_BASE >> 12)] = (u16)(q + 1);
+    if (!over_pages++) rt_log("memory: the console's 64 MB are full; more virtual memory comes from overflow pages");
+    return 1;
+}
 static int back(u32 va, u32 size) {
     if (ram_fd < 0 || va < VPT_BASE || va + size > VPT_END || !size) return 1;
     u32 first = va >> 12, last = (va + size + 0xFFF) >> 12;
     for (u32 p = first; p < last; ) {
-        if (vpt[p - (VPT_BASE >> 12)]) { p++; continue; }
+        if (vpt[p - (VPT_BASE >> 12)] || ovpt[p - (VPT_BASE >> 12)]) { p++; continue; }
         u32 n = 0;                      /* the run of pages not backed yet */
-        while (p + n < last && !vpt[p + n - (VPT_BASE >> 12)]) n++;
+        while (p + n < last && !vpt[p + n - (VPT_BASE >> 12)] && !ovpt[p + n - (VPT_BASE >> 12)]) n++;
         u32 r = phys_alloc(n << 12, 0, 0xFFFFFFFFu, 0x1000);
         if (r) { back_run(p << 12, n, (r - CONTIG_BASE) >> 12); p += n; continue; }
         for (; n; n--, p++) {           /* no run that long: page by page */
             u32 q = phys_alloc(0x1000, 0, 0xFFFFFFFFu, 0x1000);
             if (!q) {   /* physical memory is full */
+                if (over_back(p)) continue;
                 if (backing_failed++ < 4) rt_log("out of physical memory backing %08X", p << 12);
                 return 0;
             }
@@ -168,6 +199,8 @@ static int back(u32 va, u32 size) {
 static void unback(u32 va, u32 size, int release) {
     if (ram_fd < 0 || va < VPT_BASE || va + size > VPT_END) return;
     for (u32 p = va >> 12; p < (va + size + 0xFFF) >> 12; p++) {
+        u16 *o = &ovpt[p - (VPT_BASE >> 12)];
+        if (*o) { opage[*o - 1] = 0; *o = 0; over_pages--; }
         u16 *e = &vpt[p - (VPT_BASE >> 12)];
         if (!*e) continue;
         ppage[*e - 1] = 0;
@@ -674,8 +707,8 @@ void kernel_memory_summary(void) {
     u32 used = 0, contig = 0;
     for (u32 i = 0; i < PPAGES; i++) used += ppage[i];
     for (int i = 0; i < ncsizes; i++) contig += (csizes[i].size + 0xFFF) >> 12;
-    rt_log("memory: %u of %u physical pages in use: %u contiguous (%u blocks), %u back virtual memory and pool (pool %u KB)",
-           used, PPAGES, contig, ncsizes, backed_pages, (small_end - 0x70000000u) >> 10);
+    rt_log("memory: %u of %u physical pages in use: %u contiguous (%u blocks), %u back virtual memory and pool (pool %u KB); %u overflow pages",
+           used, PPAGES, contig, ncsizes, backed_pages, (small_end - 0x70000000u) >> 10, over_pages);
 }
 /* NtQueryVirtualMemory(BaseAddress, MEMORY_BASIC_INFORMATION*) */
 K(NtQueryVirtualMemory) {

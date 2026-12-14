@@ -51,6 +51,21 @@ xbox-studio --build <project dir> [c|cpp|rust]
 xbox-studio --play <game> [seconds]
 ```
 
+## Names from community projects
+
+Recompilation projects for some games publish a map of the game's executable (where its Direct3D,
+DirectSound, XInput, movie and game functions are). For a game the studio knows a map of, the Game
+page's **Get names** button (or `--names <game>`) downloads it, checks it describes the same
+executable (title ID and entry point), and keeps it in `~/.local/share/xbox-studio/symbols/`.
+The names then replace Ghidra's `FUN_xxxxxxxx` in the function list and the decompiled C, and name
+Play's hot spots. Maps known so far, both MIT-licensed, by TGP482:
+[BLACK-XBERecomp](https://github.com/TGP482/BLACK-XBERecomp) (Black) and
+[007FRWL-XBERecomp](https://github.com/TGP482/007FRWL-XBERecomp) (007: From Russia With Love).
+The studio doesn't ship their data; it downloads it on request. Your own maps can go in the same folder
+(`<title ID>.toml` in XboxXBE-Recomp's `game.toml` form, or `.txt` lines `0xADDR name`). The card
+also links other projects for the game (Halo's decompilations, the Android ports, JSRF's and Forza's
+recompilations) whose licences don't allow using their data here.
+
 ## Native runtime
 
 The Xbox has a Pentium III, so its game code is ordinary 32-bit x86. The runtime (`runtime/*.c`, written from
@@ -112,7 +127,8 @@ scratch for this project) runs that code directly on your PC instead of emulatin
   joystick on `/dev/input/js*` (Xbox-style layout) works too.
 
 Status (30-second runs): all 8 test games run without crashing. Halo shows its main menu (and with the gamepad goes on through profile, difficulty and into its first level's opening cutscene, drawn in 3D), Black its
-title screen (Start takes it on to the hard disk check and its opening credits), 007 its legal screen, Close Combat its title background, JSRF its intro logos, Army
+title screen (Start takes it on through the hard disk check, the opening credits and the next
+movie to its main menu, about 3 minutes in; that movie's picture is still garbled), 007 its legal screen, Close Combat its title background, JSRF its intro logos, Army
 Men its intro movie and loading screen, Forza its intro movie, Corvette its legal screens (its TDK
 movie stays black). Black's and Corvette's XMV movies need a decoder. Halo, Army Men, 007, Corvette and Close Combat make sound. Next: getting into
 menus and 3D scenes, then the effects DSPs.
@@ -126,7 +142,8 @@ threads, `XR_TRACE_VERTS=n` logs vertices, `XR_DUMP_VP=n` dumps vertex programs,
 `XR_TRACE_COMB=1` log textures and combiner setups, `XR_TRACE_VERTS_SKIP=n` skips vertices before
 logging, `XR_TRACE_2D=n` logs 2D object methods, `XR_TRACE_USB=n` logs USB registers and transfers,
 `XR_TRACE_INPUT=1` logs each gamepad report, `XR_PRESS=start@26,a@30+0.5,…` presses buttons at those
-seconds (held 0.15 s or `+seconds`), `XR_TRACE_PCI=1` logs PCI configuration accesses, `XR_DUMP_RAW=addr:pitch:w:h:file.ppm` saves a buffer, `XR_TRACE_FLIPS=1` logs frames, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
+seconds (held 0.15 s or `+seconds`), `XR_TRACE_PCI=1` logs PCI configuration accesses, `XR_STRICT_MEMORY=1` turns off overflow pages
+(virtual memory past the console's 64 MB, used only when a game runs out), `XR_DUMP_RAW=addr:pitch:w:h:file.ppm` saves a buffer, `XR_TRACE_FLIPS=1` logs frames, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
 memory at the end (`addr:off` follows a pointer), `XR_PROBE_STR=1` shows the text probe registers point
 to, and the end of every run lists each thread with the kernel call it is in.
 

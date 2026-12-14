@@ -5,6 +5,7 @@ mod kernel;
 mod play;
 mod project;
 mod rust;
+mod symbols;
 mod syntax;
 mod ui;
 mod xbe;
@@ -31,6 +32,16 @@ fn main() -> eframe::Result<()> {
                 std::process::exit(0)
             }
             Err(e) => { eprintln!("{}: {}", g.display(), e); std::process::exit(1) }
+        }
+    }
+    // --names <game>: fetch the community map of names for the game's executable, if one is known
+    if let Some((_, g)) = arg_after(&args, "--names") {
+        let game = match project::Game::load(&g) { Ok(x) => x, Err(e) => { eprintln!("{}: {}", g.display(), e); std::process::exit(1) } };
+        let (t, e) = (game.info.title_id, game.info.entry);
+        for (id, repo, what) in symbols::LINKS { if *id == t { println!("also: https://github.com/{repo} ({what})"); } }
+        match symbols::fetch(t, e) {
+            Ok(n) => { println!("{} names for {} from {}", n, game.info.title, symbols::source(t).unwrap_or_default()); std::process::exit(0) }
+            Err(err) => { eprintln!("{}: {err}", game.info.title); std::process::exit(1) }
         }
     }
     // --to-pe <game> <out.exe>: the PE file Ghidra gets

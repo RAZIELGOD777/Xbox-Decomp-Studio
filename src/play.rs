@@ -133,7 +133,13 @@ pub fn runtime_binary(log: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
 }
 
 /// hot code addresses → the decompiled function they are in (from the project's functions.json)
-fn name_hot(hot: &mut [Hot], project: Option<&Path>) {
+fn name_hot(hot: &mut [Hot], project: Option<&Path>, title_id: u32) {
+    // a community map's names first (library and game functions), then the decompiled project's
+    let names = crate::symbols::load(title_id);
+    for h in hot.iter_mut() {
+        let Ok(e) = u32::from_str_radix(h.eip.trim_start_matches("0x"), 16) else { continue };
+        if let Some(n) = crate::symbols::name_near(&names, e, 0x800) { h.function = n; }
+    }
     let Some(p) = project else { return };
     let Ok(text) = std::fs::read_to_string(p.join("export").join("functions.json")) else { return };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
@@ -149,7 +155,7 @@ fn name_hot(hot: &mut [Hot], project: Option<&Path>) {
         let i = fs.partition_point(|f| f.0 <= e);
         if i > 0 {
             let (a, s, n) = &fs[i - 1];
-            if s == &0 || e < a + s { h.function = format!("{n}+0x{:X}", e - a); }
+            if (s == &0 || e < a + s) && (h.function.is_empty() || !n.starts_with("FUN_")) { h.function = format!("{n}+0x{:X}", e - a); }
         }
     }
 }
@@ -316,7 +322,7 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
     let text = std::fs::read_to_string(&report)
         .map_err(|_| format!("the runtime stopped without a report (log: {})", logf.display()))?;
     let mut r: PlayReport = serde_json::from_str(&text).map_err(|e| format!("report: {e}"))?;
-    name_hot(&mut r.hot, project);
+    name_hot(&mut r.hot, project, title_id);
     r.log = logf.clone();
     r.frame = read_ppm(&framef);
     let all = std::fs::read_to_string(&logf).unwrap_or_default();

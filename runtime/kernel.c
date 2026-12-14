@@ -52,11 +52,65 @@ static u64 system_time(void) {   /* 100 ns units since 1601 */
 /* 0x08000000–0x6FFF0000: the game's virtual memory; 0x70000000–0x7FFF0000: small kernel objects
  * (processor blocks, events, TLS); 0x80000000–0x84000000: contiguous ("physical") memory, which the
  * GPU sees at physical address = address - 0x80000000 */
-static u32 vm_next = 0x08000000u, small_next = 0x70000000u, small_end = 0x70000000u, contig_next = 0x80010000u;
+static u32 vm_next = 0x08000000u, small_next = 0x70000000u, small_end = 0x70000000u;
 #define CONTIG_BASE 0x80000000u
 #define CONTIG_END  0x84000000u
 static struct { u32 addr, size; } csizes[4096];
 static int ncsizes;
+
+/* physical memory, by 4 KB page. The bottom 0x60000 is the kernel's (games ask for memory from
+ * 0x61000 up by exact address: Halo); the top 20 KB is the GPU's instance memory. Allocations
+ * without an address range come from the top down, which leaves the low memory to games that
+ * ask for it. Called with `big` held. */
+#define PPAGES ((CONTIG_END - CONTIG_BASE) >> 12)
+static u8 ppage[PPAGES];
+static void phys_init(void) {
+    for (u32 i = 0; i < 0x60; i++) ppage[i] = 1;
+    for (u32 i = PPAGES - 5; i < PPAGES; i++) ppage[i] = 1;
+}
+static int phys_free_run(u32 p, u32 np) {
+    for (u32 i = 0; i < np; i++) if (ppage[p + i]) return 0;
+    return 1;
+}
+static u32 phys_alloc(u32 size, u32 lo, u32 hi, u32 align) {
+    static int ready;
+    if (!ready) { phys_init(); ready = 1; }
+    u32 np = (size + 0xFFF) >> 12, ap = align > 0x1000 ? align >> 12 : 1;
+    if (!np) np = 1;
+    if (hi >= CONTIG_END - CONTIG_BASE) hi = CONTIG_END - CONTIG_BASE - 1;
+    u32 first = ((lo >> 12) + ap - 1) / ap * ap, last = (hi + 1) >> 12;   /* pages [first, last) */
+    if (last < np || first + np > last) return 0;
+    int ranged = lo != 0 || hi < CONTIG_END - CONTIG_BASE - 0x6000;
+    if (ranged) {
+        for (u32 p = first; p + np <= last; p += ap)
+            if (phys_free_run(p, np)) { memset(ppage + p, 1, np); return CONTIG_BASE + (p << 12); }
+    } else {
+        for (u32 p = (last - np) / ap * ap; p + 1 > first && p < last; p -= ap) {
+            if (phys_free_run(p, np)) { memset(ppage + p, 1, np); return CONTIG_BASE + (p << 12); }
+            if (p < ap) break;
+        }
+    }
+    return 0;
+}
+static void phys_free(u32 addr) {
+    for (int i = 0; i < ncsizes; i++)
+        if (csizes[i].addr == addr) {
+            u32 p = (addr - CONTIG_BASE) >> 12, np = (csizes[i].size + 0xFFF) >> 12;
+            if (!np) np = 1;
+            memset(ppage + p, 0, np);
+            csizes[i] = csizes[--ncsizes];
+            return;
+        }
+}
+/* contiguous memory in a physical range, zeroed */
+static u32 contig_alloc(u32 size, u32 lo, u32 hi, u32 align) {
+    pthread_mutex_lock(&big);
+    u32 r = phys_alloc(size, lo, hi, align);
+    if (r && ncsizes < 4096) { csizes[ncsizes].addr = r; csizes[ncsizes].size = size; ncsizes++; }
+    pthread_mutex_unlock(&big);
+    if (r) memset(P(r), 0, size);
+    return r;
+}
 
 static u32 map_at(u32 want, u32 size) {
     void *m = mmap(P(want), size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -70,9 +124,8 @@ void *guest_alloc(u32 size, u32 align, int contiguous) {
     if (align < 16) align = 16;
     u32 r = 0;
     if (contiguous) {
-        u32 a = (contig_next + align - 1) & ~(align - 1);
-        if (a + size <= CONTIG_END) { r = a; contig_next = a + ((size + 15) & ~15u); }
-        if (r && ncsizes < 4096) { csizes[ncsizes].addr = r; csizes[ncsizes].size = size; ncsizes++; }
+        pthread_mutex_unlock(&big);
+        return P(contig_alloc(size, 0, 0xFFFFFFFFu, align));
     } else {
         u32 a = (small_next + align - 1) & ~(align - 1);
         if (a + size > small_end) {
@@ -364,13 +417,27 @@ K(ExAllocatePool) { return A(guest_alloc(a[0], 16, 0)); }
 K(ExAllocatePoolWithTag) { return A(guest_alloc(a[0], 16, 0)); }
 K(ExFreePool) { UNUSED; return 0; }
 K(ExQueryPoolBlockSize) { UNUSED; return 0x1000; }
-K(MmAllocateContiguousMemory) { return A(guest_alloc(a[0], 0x1000, 1)); }
-K(MmAllocateContiguousMemoryEx) { return A(guest_alloc(a[0], a[3] > 0x1000 ? a[3] : 0x1000, 1)); }
-K(MmFreeContiguousMemory) { UNUSED; return 0; }
+K(MmAllocateContiguousMemory) { return contig_alloc(a[0], 0, 0xFFFFFFFFu, 0x1000); }
+/* MmAllocateContiguousMemoryEx(Size, LowestAcceptable, HighestAcceptable, Alignment, Protect) */
+K(MmAllocateContiguousMemoryEx) {
+    u32 r = contig_alloc(a[0], a[1], a[2], a[3]);
+    static int n = -1;
+    if (n < 0) n = getenv("XR_TRACE_MEM") ? 200 : 0;
+    if ((n > 0 && n--) || !r)
+        rt_log("contiguous: %u bytes, between %08X and %08X, align %X -> %08X", a[0], a[1], a[2], a[3], r);
+    return r;
+}
+K(MmFreeContiguousMemory) { pthread_mutex_lock(&big); phys_free(a[0]); pthread_mutex_unlock(&big); return 0; }
 K(MmPersistContiguousMemory) { UNUSED; return 0; }
 K(MmAllocateSystemMemory) { return A(guest_alloc(a[0], 0x1000, 0)); }
 K(MmFreeSystemMemory) { UNUSED; return a[1]; }
-K(MmGetPhysicalAddress) { return a[0] >= CONTIG_BASE && a[0] < CONTIG_END ? a[0] - CONTIG_BASE : a[0]; }
+K(MmGetPhysicalAddress) {
+    u32 r = a[0] >= CONTIG_BASE && a[0] < CONTIG_END ? a[0] - CONTIG_BASE : a[0];
+    static int n = -1;
+    if (n < 0) n = getenv("XR_TRACE_MEM") ? 400 : 0;
+    if (n > 0 && (r >= 0x04000000u)) { n--; rt_log("physical address of %08X? (not physical memory) from %08X", a[0], cur_thread ? cur_thread->call_from : 0); }
+    return r;
+}
 K(MmMapIoSpace) { return a[0] >= 0xFC000000u ? a[0] : CONTIG_BASE + (a[0] & 0x03FFFFFFu); }
 K(MmUnmapIoSpace) { UNUSED; return 0; }
 K(MmClaimGpuInstanceMemory) {
@@ -798,6 +865,7 @@ static u32 open_file(u32 ph, u32 oa, u32 io, u32 disp, u32 options) {
     if (!f) { iosb(io, st, 0); return st; }
     u32 h = h_new(H_FILE, f, 0);
     snprintf(h_get(h)->link, sizeof h_get(h)->link, "%s", name);
+    if (getenv("XR_TRACE_IO")) rt_log("open: %s -> handle %u", name, h);
     U32(ph) = h;
     iosb(io, ST_OK, created ? 2 : 1);
     return ST_OK;
@@ -831,6 +899,8 @@ K(NtWriteFile) {
     i64 off;
     if (a[7]) memcpy(&off, P(a[7]), 8); else off = file_pos(h);
     i64 n = dfile_write(h->host, P(a[5]), a[6], off);
+    { static int tw = -1; if (tw < 0) tw = getenv("XR_TRACE_IO") ? atoi(getenv("XR_TRACE_IO")) : 0;
+      if (tw > 0) { tw--; rt_log("write: handle %u, %u bytes at %lld -> %lld", a[0], a[6], (long long)off, (long long)n); } }
     if (n < 0) { iosb(a[4], ST_ACCESS_DENIED, 0); return ST_ACCESS_DENIED; }
     set_pos(h, off + n);
     iosb(a[4], ST_OK, (u32)n);

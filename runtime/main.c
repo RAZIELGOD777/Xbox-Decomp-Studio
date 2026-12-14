@@ -379,10 +379,13 @@ static int probe_hit(ucontext_t *uc) {
     u32 at = (u32)g[REG_EIP] - 1;
     for (int i = 0; i < nprobes; i++) {
         if (probe_at[i] != at) continue;
-        if (probe_hits[i]++ < 8) {
+        static long skip = -1;
+        if (skip < 0) skip = getenv("XR_PROBE_SKIP") ? atol(getenv("XR_PROBE_SKIP")) : 0;
+        u32 hit = probe_hits[i]++;
+        if (hit >= (u32)skip && hit < (u32)skip + 8) {
             u32 *sp = (u32 *)(uintptr_t)g[REG_ESP];
-            rt_log("probe %08X (thread %u): eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X | %08X %08X %08X %08X",
-                   at, cur_thread ? cur_thread->id : 0, (u32)g[REG_EAX], (u32)g[REG_EBX], (u32)g[REG_ECX], (u32)g[REG_EDX],
+            rt_log("probe %08X hit %u (thread %u): eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X | %08X %08X %08X %08X",
+                   at, hit, cur_thread ? cur_thread->id : 0, (u32)g[REG_EAX], (u32)g[REG_EBX], (u32)g[REG_ECX], (u32)g[REG_EDX],
                    (u32)g[REG_ESI], (u32)g[REG_EDI], (u32)g[REG_EBP], (u32)g[REG_ESP], sp[0], sp[1], sp[2], sp[3]);
         }
         *(u8 *)(uintptr_t)at = probe_byte[i];   /* run the real instruction once, single-stepped */
@@ -718,6 +721,12 @@ static void load_xbe(const char *path) {
     xbe.base = rd32(b, 0x104);
     xbe.header_size = rd32(b, 0x108);
     xbe.image_size = rd32(b, 0x10C);
+    {   /* the Direct3D library's build, from the library version table (name[8], major, minor, build, flags) */
+        u32 nl = rd32(b, 0x160), la = rd32(b, 0x164) - rd32(b, 0x104);
+        for (u32 i = 0; i < nl && i < 64 && la + i * 16 + 16 <= (u32)size; i++)
+            if (!memcmp(b + la + i * 16, "D3D8\0", 5)) xbe.d3d_build = *(const u16 *)(b + la + i * 16 + 12);
+        if (xbe.d3d_build) rt_log("Direct3D library build %u", xbe.d3d_build);
+    }
     u32 cert = rd32(b, 0x118) - xbe.base;
     xbe.nsections = rd32(b, 0x11C);
     u32 sh = rd32(b, 0x120) - xbe.base;

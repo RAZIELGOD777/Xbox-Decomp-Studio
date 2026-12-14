@@ -34,6 +34,7 @@ typedef int64_t i64;
 /* ---- the loaded game (main.c) */
 typedef struct {
     u32 base, image_size, header_size, entry, kthunks, tls_dir;
+    u32 d3d_build;     /* the Direct3D library's build number (0: none found) */
     u32 stack_size;
     char title[64];
     u32 title_id;

@@ -94,7 +94,34 @@ static void clear_surface(u32 flags) {
     clears++;
 }
 
+/* NO_OPERATION with a parameter is a "software method": PGRAPH stops, latches the method and its
+ * data in the TRAPPED registers and raises its error/notify interrupt; the driver's interrupt
+ * handler acts on it and clears the interrupt, and only then does the command stream go on. */
+static volatile int nop_wait;
+static u32 reports;
+static u64 now_ns(void);
+static void software_method(int sc, u32 m, u32 v) {
+    REG(0x400704) = (m & 0x1FFC) | ((u32)sc << 16);   /* NV_PGRAPH_TRAPPED_ADDR (channel 0) */
+    REG(0x400708) = v;                                  /* NV_PGRAPH_TRAPPED_DATA_LOW */
+    REG(0x400108) |= 1;                                 /* NV_PGRAPH_NSOURCE: notification */
+    REG(0x400100) |= 0x00100000;                        /* NV_PGRAPH_INTR: error */
+    REG(0x400720) |= 1;                                 /* PGRAPH takes methods until the driver says not */
+    gpu_update_pmc();
+    nop_wait = 1;
+}
+
+/* Software methods are on for Direct3D builds before 4627 (Halo's 3925 needs them). Later builds go on
+ * to use the NV2A's flip counters once they run, and those are not modelled yet, so for them the
+ * methods are skipped for now. XR_SWMETHOD=1/0 overrides. */
+static int swmethods(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("XR_SWMETHOD") ? atoi(getenv("XR_SWMETHOD")) : (xbe.d3d_build && xbe.d3d_build < 4627);
+    return on;
+}
+
 static void method(int sc, u32 m, u32 v) {
+    { static int k = -1; if (k < 0) k = getenv("XR_TRACE_METHODS") ? 60 : 0;
+      if (k > 0) { k--; rt_log("gpu: method %04X = %08X", m, v); } }
     if (m >= 0x180 && m < 0x1C0) ctx_dma[(m - 0x180) / 4] = v;
     counts[sc][(m >> 2) & 2047]++;
     switch (m) {
@@ -112,6 +139,19 @@ static void method(int sc, u32 m, u32 v) {
         }
         break;
     case 0x1D70: *ram(dma_base(ctx_dma[(0x1A4 - 0x180) / 4]) + sema_off) = v; semas++; break;   /* BACK_END_WRITE_SEMAPHORE_RELEASE */
+    case 0x0100: if (v && swmethods()) software_method(sc, m, v); break;   /* NO_OPERATION */
+    case 0x17D0: {                                                  /* GET_REPORT: type << 24 | offset */
+        /* a report: 64-bit timestamp, the value (pixels that passed the depth test: none, since
+         * nothing is drawn yet), and a status word that is 0 once written */
+        u32 at = dma_base(ctx_dma[(0x1A8 - 0x180) / 4]) + (v & 0xFFFFFF);
+        u64 ts = now_ns();
+        *ram(at) = (u32)ts;
+        *ram(at + 4) = (u32)(ts >> 32);
+        *ram(at + 8) = 0;
+        *ram(at + 12) = 0;
+        if (reports++ < 4) rt_log("gpu: report %08X written at %08X (report DMA %08X)", v, at, ctx_dma[(0x1A8 - 0x180) / 4]);
+        break;
+    }
     case 0x0130:                                                    /* FLIP_STALL: a frame is done */
         flips++;
         if ((surf_pitch & 0xFFFF) && ((surf_format >> 8) & 0xF) != 2) {
@@ -168,6 +208,11 @@ static void run_fifo(void) {
     if ((v = user[0x44 / 4]) != seen_uget) { seen_uget = v; my_get = v; }
     if ((v = REG(0x3244)) != seen_rget) { seen_rget = v; my_get = v; }
     REG(0x3240) = seen_rput = my_put;            /* PFIFO's copy follows the channel's PUT */
+    if (nop_wait) {                              /* a software method is still being handled: until the */
+        if (REG(0x400100) & 0x00100000) return;  /* interrupt is cleared and the driver lets PGRAPH take */
+        if (!(REG(0x400720) & 1)) return;        /* methods again (NV_PGRAPH_FIFO access) */
+        nop_wait = 0;
+    }
     u32 put = my_put, get = my_get, ret = 0;
     if (put == get) return;
     u32 n0 = words;
@@ -188,6 +233,7 @@ static void run_fifo(void) {
                 method((int)sc, kind ? m : m + i * 4, v);
             }
             words += n + 1;
+            if (nop_wait) break;
             continue;
         }
         odd_cmds++;
@@ -203,12 +249,22 @@ static u64 now_ns(void) {
     return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
 }
 
+/* the game's GPU interrupt handler, at device IRQL, holding the CPU */
+static void gpu_isr(KThreadInfo *t) {
+    u8 old = *(u8 *)(t->kpcr + 0x24);
+    *(u8 *)(t->kpcr + 0x24) = 0x1B;
+    cpu_take();
+    kernel_interrupt(0x33);            /* the GPU is IRQ 3 */
+    cpu_give();
+    *(u8 *)(t->kpcr + 0x24) = old;
+}
+
 void *gpu_thread(void *arg) {
     (void)arg;
     /* the interrupt handler runs here: it needs a processor block like any Xbox thread */
     KThreadInfo *t = calloc(1, sizeof *t);
     thread_setup_current(t, 0, 0);
-    u64 start = now_ns(), next_vb = start + 16666667ull;
+    u64 start = now_ns(), next_vb = start + 16666667ull, last_isr = 0;
     u32 line = 0;
     while (!quitting) {
         /* idle: write-back flush done, FIFO cache empty, run-out empty, pusher not busy, graphics idle */
@@ -238,15 +294,10 @@ void *gpu_thread(void *arg) {
             if (vblanks % 60 == 0) gpu_save_frame();   /* once a second: the latest picture */
             REG(0x600100) |= 1;
             gpu_update_pmc();
-            if (REG(0x100) & 0x01000000) {
-                u8 old = *(u8 *)(t->kpcr + 0x24);
-                *(u8 *)(t->kpcr + 0x24) = 0x1B;    /* device level while the handler runs */
-                cpu_take();
-                kernel_interrupt(0x33);            /* the GPU is IRQ 3 */
-                cpu_give();
-                *(u8 *)(t->kpcr + 0x24) = old;
-            }
+            if (REG(0x100) & 0x01000000) { gpu_isr(t); last_isr = now; }
         }
+        /* other pending GPU interrupts (software methods, …): the handler runs again every ms until cleared */
+        if (REG(0x100) && (REG(0x140) & 1) && (nop_wait || now - last_isr > 1000000ull)) { gpu_isr(t); last_isr = now; }
         usleep(100);
     }
     return NULL;
@@ -299,6 +350,7 @@ u32 gpu_stat(int which) { return which == 0 ? flips : which == 1 ? vblanks : cle
 void gpu_summary(void) {
     gpu_save_frame();
     rt_log("gpu: %u command words, %u semaphores, %u flips, %u vblanks, %u odd commands", words, semas, flips, vblanks, odd_cmds);
+    rt_log("gpu: %u reports written", reports);
     rt_log("gpu: %u clears; display at %08X (format %u, pitch %u); last frame %08X %ux%u pitch %u", clears,
            REG(0x600800) ? REG(0x600800) : disp_fb, disp_format, disp_pitch, done_fb, done_w, done_h, done_pitch);
     if (nsema_seen) {

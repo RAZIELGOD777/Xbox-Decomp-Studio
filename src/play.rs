@@ -154,6 +154,29 @@ fn name_hot(hot: &mut [Hot], project: Option<&Path>) {
 
 /// Run `game` (folder, .iso or .xbe) for `seconds`. `xbe` is the game's default.xbe; `title_id` names
 /// its save folder; `project` (if decompiled) names the hot spots.
+/// Where a running game's picture appears (see `read_live`).
+pub fn live_path(title_id: u32) -> PathBuf {
+    data_dir().join("play").join(format!("{title_id:08X}")).join("live.bin")
+}
+
+/// The running game's latest picture, if it changed since `last` (its sequence number): the runtime
+/// writes "XRLV", a sequence number (odd while it writes), width, height, then RGB.
+pub fn read_live(path: &Path, last: u32) -> Option<(u32, usize, usize, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hd = [0u8; 16];
+    f.read_exact(&mut hd).ok()?;
+    let word = |i: usize| u32::from_le_bytes(hd[i..i + 4].try_into().unwrap());
+    let (seq, w, h) = (word(4), word(8) as usize, word(12) as usize);
+    if &hd[..4] != b"XRLV" || seq == last || seq & 1 == 1 || w == 0 || h == 0 || w > 1920 || h > 1080 { return None; }
+    let mut rgb = vec![0u8; w * h * 3];
+    f.read_exact(&mut rgb).ok()?;
+    f.seek(SeekFrom::Start(4)).ok()?;
+    let mut again = [0u8; 4];
+    f.read_exact(&mut again).ok()?;
+    (u32::from_le_bytes(again) == seq).then_some((seq, w, h, rgb))   // not rewritten meanwhile
+}
+
 /// `volume`: sound volume in percent (0: silent).
 pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Option<&Path>, volume: u32,
             cancel: Arc<AtomicBool>, mut log: impl FnMut(String)) -> Result<PlayReport, String> {
@@ -167,6 +190,8 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
     let report = run.join("report.json");
     let logf = run.join("run.log");
     let framef = run.join("frame.ppm");
+    let livef = live_path(title_id);
+    let _ = std::fs::remove_file(&livef);
     let _ = std::fs::remove_file(&report);
     let _ = std::fs::remove_file(&framef);
     log(format!("Playing on the native runtime for {seconds} s…"));
@@ -178,6 +203,7 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
         .arg("--log").arg(&logf)
         .arg("--saves").arg(&saves)
         .arg("--frame").arg(&framef)
+        .arg("--live").arg(&livef)
         .env("XR_VOLUME", format!("{:.2}", volume.min(100) as f32 / 100.0))
         .env("XR_AUDIO", if volume == 0 { "0" } else { "1" })
         .stdout(Stdio::null()).stderr(Stdio::null())

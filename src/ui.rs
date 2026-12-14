@@ -187,6 +187,8 @@ pub struct App {
     play_for: Option<PathBuf>,
     play_report: Option<(PathBuf, Result<crate::play::PlayReport, String>)>,
     play_frame: Option<egui::TextureHandle>,
+    /// the running game's picture: its file, texture and sequence number
+    play_live: Option<(PathBuf, Option<egui::TextureHandle>, u32)>,
     play_secs: u32,
     play_cancel: Arc<AtomicBool>,
 }
@@ -204,7 +206,7 @@ impl App {
             strsym: None, str_filter: String::new(), str_symbols: false,
             hex: None, hex_section: None, hex_goto: String::new(), hex_scroll: None,
             notes: Default::default(), note_draft: String::new(), note_for: None, toast: None, lang: Lang::C,
-            play_rx: None, play_for: None, play_report: None, play_frame: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
+            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
         };
         a.scan();
         a
@@ -1075,7 +1077,10 @@ impl App {
                 self.start_play(i);
             }
         }
-        if self.shot_frames == 39 && (self.play_rx.is_some() || self.play_report.is_none() && std::env::var("XBOXSTUDIO_PLAY").is_ok()) {
+        // XBOXSTUDIO_SHOT_LIVE=<n>: take it while the game runs, once its picture has changed n times
+        let live_ready = std::env::var("XBOXSTUDIO_SHOT_LIVE").ok().and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|n| self.play_live.as_ref().is_some_and(|l| l.2 / 2 >= n));
+        if self.shot_frames == 39 && !live_ready && (self.play_rx.is_some() || self.play_report.is_none() && std::env::var("XBOXSTUDIO_PLAY").is_ok()) {
             self.shot_frames = 38;
         }
         if self.shot_frames == 40 { ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default())); }
@@ -1142,6 +1147,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
         self.poll(ctx);
         self.poll_extra(ctx);
+        self.game_window(ctx);
         // XBOXSTUDIO_COPYTEST=<text>: put text on the clipboard once (for testing copy on this desktop)
         if let Ok(t) = std::env::var("XBOXSTUDIO_COPYTEST") {
             if self.shot_frames == 0 && self.t_start.elapsed().as_secs_f32() > 1.5 && self.toast.is_none() {
@@ -1243,6 +1249,7 @@ impl App {
         self.play_rx = Some(rx);
         self.play_for = Some(g.path.clone());
         self.play_report = None;
+        self.play_live = Some((crate::play::live_path(g.info.title_id), None, 0));
         self.play_cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.play_cancel.clone();
         self.log.push(format!("── Play {} ({} s) ──", g.info.title, secs));
@@ -1250,6 +1257,31 @@ impl App {
             let r = crate::play::play(&g.path, &xbe, g.info.title_id, secs, project.as_deref(), volume, cancel, |_| {});
             let _ = tx.send(r);
         });
+    }
+
+    /// While a game runs, its picture in a window of its own; closing the window stops the game.
+    fn game_window(&mut self, ctx: &egui::Context) {
+        let Some((_, Some(tex), _)) = &self.play_live else { return };
+        if self.play_rx.is_none() { return; }
+        let tex = tex.clone();
+        let title = self.play_for.as_ref().and_then(|p| self.games.iter().find(|g| &g.path == p))
+            .map(|g| g.info.title.clone()).unwrap_or_else(|| "Xbox".into());
+        let cancel = self.play_cancel.clone();
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("xbox-game"),
+            egui::ViewportBuilder::default().with_title(format!("{title} — Xbox Studio")).with_inner_size([960.0, 720.0]),
+            |ctx, _| {
+                egui::CentralPanel::default().frame(Frame::new().fill(egui::Color32::BLACK)).show(ctx, |ui| {
+                    let avail = ui.available_size();
+                    let size = tex.size_vec2();
+                    let k = (avail.x / size.x).min(avail.y / size.y);
+                    ui.centered_and_justified(|ui| { ui.add(egui::Image::new(&tex).fit_to_exact_size(size * k)); });
+                });
+                if ctx.input(|i| i.viewport().close_requested()) { cancel.store(true, Ordering::Relaxed); }
+                if std::env::var("XBOXSTUDIO_GAME_INFO").is_ok() && ctx.cumulative_pass_nr() % 100 == 50 {
+                    eprintln!("game window: {:?} showing {:?}", ctx.screen_rect(), tex.size());
+                }
+            });
     }
 
     /// the result of Play: how far the game got on the native runtime
@@ -1264,8 +1296,14 @@ impl App {
                         ui.label(bold(format!("Running {} on the native runtime…", g.info.title), 17.0).color(TEXT));
                         if ui.small_button("Stop").clicked() { self.play_cancel.store(true, Ordering::Relaxed); }
                     });
-                    ui.label(RichText::new(format!("It stops by itself after {} s and reports how far it got. (Sound is not played yet, and the \
-                        graphics stand-in shows the last frame without drawing triangles.)", self.play_secs)).color(TEXT_DIM));
+                    ui.label(RichText::new(format!("It stops by itself after {} s and reports how far it got. (Triangles are not drawn \
+                        yet: you see screen clears, and movies.)", self.play_secs)).color(TEXT_DIM));
+                    if let Some((_, Some(t), _)) = &self.play_live {
+                        ui.add_space(8.0);
+                        let w = ui.available_width().min(960.0);
+                        let size = t.size_vec2();
+                        ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(w, w * size.y / size.x)).corner_radius(CornerRadius::same(10)));
+                    }
                 });
                 ui.add_space(16.0);
             }
@@ -1343,6 +1381,19 @@ impl App {
     }
 
     fn poll_extra(&mut self, ctx: &egui::Context) {
+        if self.play_rx.is_some() {
+            if let Some((path, tex, seq)) = &mut self.play_live {
+                if let Some((s, w, h, rgb)) = crate::play::read_live(path, *seq) {
+                    let img = egui::ColorImage::from_rgb([w, h], &rgb);
+                    match tex {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => *tex = Some(ctx.load_texture("play-live", img, egui::TextureOptions::LINEAR)),
+                    }
+                    *seq = s;
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
         if let Some(rx) = &self.play_rx {
             if let Ok(r) = rx.try_recv() {
                 let p = self.play_for.clone().unwrap_or_default();

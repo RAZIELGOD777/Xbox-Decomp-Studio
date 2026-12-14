@@ -902,6 +902,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) log_path = argv[++i];
         else if (!strcmp(argv[i], "--saves") && i + 1 < argc) saves_dir = argv[++i];
         else if (!strcmp(argv[i], "--frame") && i + 1 < argc) frame_path = argv[++i];
+        else if (!strcmp(argv[i], "--live") && i + 1 < argc) live_path = argv[++i];
     }
     if (!xbe_path) {
         fprintf(stderr, "usage: xbox-runtime --xbe default.xbe --game <folder|iso> [--seconds N] [--report out.json] [--log file] [--saves dir]\n");

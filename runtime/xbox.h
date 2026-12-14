@@ -88,7 +88,7 @@ void kernel_memory_summary(void);
 u32 gpu_stat(int which);           /* 0 frames, 1 vblanks, 2 clears */
 void gpu_display_mode(u32 fb, u32 pitch, u32 format);
 void gpu_save_frame(void);
-extern const char *frame_path;     /* --frame: where the picture goes */
+extern const char *frame_path, *live_path;   /* --frame: where the picture goes; --live: the studio's live view */
 void kernel_interrupt(u32 vector);
 
 /* one CPU: game code runs on one thread at a time, as on the Xbox. A thread holds the CPU while it

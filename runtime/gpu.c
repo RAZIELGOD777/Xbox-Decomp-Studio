@@ -9,6 +9,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdio.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 
 volatile u32 gpu_bytes;
 static volatile u32 flips, semas, vblanks, words, odd_cmds, overlay_frames;
@@ -232,6 +235,8 @@ static u64 now_ns(void) {
 
 /* the game's GPU interrupt handler, at device IRQL, holding the CPU */
 static u32 isr_calls;
+static u32 ov_taken, ov_buf, ov_vblank;   /* the overlay: a buffer was shown, which, when */
+static void live_frame(void);
 static void gpu_isr(KThreadInfo *t) {
     isr_calls++;
     u8 old = *(u8 *)(t->kpcr + 0x24);
@@ -275,10 +280,11 @@ void *gpu_thread(void *arg) {
             if (now > next_vb + 100000000ull) next_vb = now + 16666667ull;
             vblanks++;
             if (vblanks % 60 == 0) gpu_save_frame();   /* once a second: the latest picture */
+            if (vblanks % 2 == 0) live_frame();        /* 30 times a second for the studio */
             REG(0x600100) |= 1;
             /* the video overlay (movies) takes its queued buffers at vertical blank: NV_PVIDEO_BUFFER
              * clears and NV_PVIDEO_INTR says which were taken */
-            if (REG(0x8700)) { overlay_frames++; REG(0x8100) |= (REG(0x8700) & 1) | ((REG(0x8700) & 0x10) ? 0x10 : 0); REG(0x8700) = 0; }
+            if (REG(0x8700)) { ov_taken = 1; ov_buf = (REG(0x8700) & 1) ? 0 : 1; ov_vblank = vblanks; overlay_frames++; REG(0x8100) |= (REG(0x8700) & 1) | ((REG(0x8700) & 0x10) ? 0x10 : 0); REG(0x8700) = 0; }
             gpu_update_pmc();
             if (REG(0x100) & 0x01000000) { gpu_isr(t); last_isr = now; }
         }
@@ -293,10 +299,35 @@ void *gpu_thread(void *arg) {
  * gave AvSetDisplayMode), saved as a PPM image */
 static u32 disp_fb, disp_pitch, disp_format;
 void gpu_display_mode(u32 fb, u32 pitch, u32 format) { disp_fb = fb; disp_pitch = pitch; disp_format = format; }
-const char *frame_path;
+const char *frame_path, *live_path;
 static u32 frames_saved;
-void gpu_save_frame(void) {
-    if (!frame_path) return;
+static u8 pic[1920 * 1080 * 3];
+
+/* the video overlay's latest buffer (YUY2 or UYVY), scaled into its output rectangle */
+static void overlay(u32 w, u32 h) {
+    u32 b = ov_buf, base = REG(0x8900 + 4 * b), off = REG(0x8920 + 4 * b), in = REG(0x8928 + 4 * b);
+    u32 fmt = REG(0x8958 + 4 * b), out = REG(0x8948 + 4 * b), osz = REG(0x8950 + 4 * b);
+    u32 iw = in & 0xFFFF, ih = in >> 16, pitch = fmt & 0x1FFF, ox = out & 0xFFFF, oy = out >> 16, ow = osz & 0xFFFF, oh = osz >> 16;
+    int yuy2 = (fmt >> 16) & 1;
+    if (!iw || !ih || !ow || !oh || !pitch) return;
+    u32 src = (base + off) & 0x03FFFFFFu;
+    for (u32 y = 0; y < oh && oy + y < h; y++) {
+        const u8 *row = (const u8 *)ram(src + (y * ih / oh) * pitch);
+        u8 *o = pic + ((oy + y) * w + ox) * 3;
+        for (u32 x = 0; x < ow && ox + x < w; x++, o += 3) {
+            u32 sx = x * iw / ow;
+            const u8 *q = row + (sx & ~1u) * 2;
+            int Y = yuy2 ? q[(sx & 1) * 2] : q[1 + (sx & 1) * 2], U = (yuy2 ? q[1] : q[0]) - 128, V = (yuy2 ? q[3] : q[2]) - 128;
+            int c = (Y - 16) * 298;
+            int r = (c + 409 * V + 128) >> 8, g = (c - 100 * U - 208 * V + 128) >> 8, bl = (c + 516 * U + 128) >> 8;
+            o[0] = r < 0 ? 0 : r > 255 ? 255 : r; o[1] = g < 0 ? 0 : g > 255 ? 255 : g; o[2] = bl < 0 ? 0 : bl > 255 ? 255 : bl;
+        }
+    }
+}
+
+/* the picture as the TV shows it, into pic: the last finished frame (or the display's frame buffer),
+ * with a movie playing on the overlay over it */
+static int picture(u32 *pw, u32 *ph) {
     u32 start, pitch, w, h;
     int bpp;
     if (done_fb && done_w && done_h && done_w <= 1920 && done_h <= 1080) {
@@ -304,19 +335,14 @@ void gpu_save_frame(void) {
     } else {
         start = REG(0x600800) ? REG(0x600800) : disp_fb;
         pitch = disp_pitch ? disp_pitch : 640 * 4;
-        if (!start) return;
+        if (!start) return 0;
         w = pitch >= 1920 * 4 ? 1920 : pitch >= 1280 * 4 ? 1280 : pitch >= 720 * 4 ? 720 : pitch >= 640 * 4 ? 640 : pitch >= 1280 * 2 ? 1280 : pitch / 2;
         bpp = pitch / w >= 4 ? 4 : 2;
         h = w == 1920 ? 1080 : w == 1280 ? 720 : 480;
     }
-    char tmp[600];
-    snprintf(tmp, sizeof tmp, "%s.tmp", frame_path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return;
-    fprintf(f, "P6\n%u %u\n255\n", w, h);
-    static u8 line[1920 * 3];
     for (u32 y = 0; y < h; y++) {
         const u8 *row = (const u8 *)ram(start + y * pitch);
+        u8 *line = pic + y * w * 3;
         for (u32 x = 0; x < w; x++) {
             if (bpp == 4) { line[x * 3] = row[x * 4 + 2]; line[x * 3 + 1] = row[x * 4 + 1]; line[x * 3 + 2] = row[x * 4]; }
             else {
@@ -324,11 +350,48 @@ void gpu_save_frame(void) {
                 line[x * 3] = (u8)((c >> 11) << 3); line[x * 3 + 1] = (u8)(((c >> 5) & 63) << 2); line[x * 3 + 2] = (u8)((c & 31) << 3);
             }
         }
-        fwrite(line, 3, w, f);
     }
+    if (ov_taken && vblanks - ov_vblank < 15) overlay(w, h);    /* a movie is playing */
+    *pw = w; *ph = h;
+    return 1;
+}
+
+void gpu_save_frame(void) {
+    u32 w, h;
+    if (!frame_path || !picture(&w, &h)) return;
+    char tmp[600];
+    snprintf(tmp, sizeof tmp, "%s.tmp", frame_path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%u %u\n255\n", w, h);
+    fwrite(pic, 3, w * h, f);
     fclose(f);
     rename(tmp, frame_path);
     frames_saved++;
+}
+
+/* --live file: the studio shows the game as it plays. 16 bytes "XRLV", sequence (odd while being
+ * written), width, height; then the picture as RGB */
+static void live_frame(void) {
+    static u8 *map;
+    static int failed;
+    if (!live_path || failed) return;
+    const u32 size = 16 + sizeof pic;
+    if (!map) {
+        int fd = open(live_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0 || ftruncate(fd, size) < 0) { failed = 1; return; }
+        map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (map == MAP_FAILED) { map = NULL; failed = 1; return; }
+        memcpy(map, "XRLV", 4);
+    }
+    u32 w, h;
+    volatile u32 *hd = (volatile u32 *)map;
+    hd[1]++;                                    /* odd: being written */
+    __sync_synchronize();
+    if (picture(&w, &h)) { hd[2] = w; hd[3] = h; memcpy(map + 16, pic, w * h * 3); }
+    __sync_synchronize();
+    hd[1]++;
 }
 
 u32 gpu_stat(int which) { return which == 0 ? flips : which == 1 ? vblanks : clears; }

@@ -14,6 +14,8 @@ const SOURCES: &[(&str, &str)] = &[
     ("main.c", include_str!("../runtime/main.c")),
     ("kernel.c", include_str!("../runtime/kernel.c")),
     ("disc.c", include_str!("../runtime/disc.c")),
+    ("gpu.c", include_str!("../runtime/gpu.c")),
+    ("crypto.c", include_str!("../runtime/crypto.c")),
     ("xbox.h", include_str!("../runtime/xbox.h")),
     ("kernel_table.h", include_str!("../runtime/kernel_table.h")),
 ];
@@ -35,6 +37,9 @@ pub struct Hardware {
     #[serde(default)] pub apu_words_written: u64,
     #[serde(default)] pub port_writes: u64,
     #[serde(default)] pub gpu_command_bytes: u64,
+    #[serde(default)] pub frames: u64,
+    #[serde(default)] pub vblanks: u64,
+    #[serde(default)] pub clears: u64,
 }
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct PlayReport {
@@ -50,6 +55,25 @@ pub struct PlayReport {
     #[serde(default)] pub hardware: Hardware,
     #[serde(skip)] pub log: PathBuf,
     #[serde(skip)] pub tail: Vec<String>,
+    /// the last frame the GPU finished: (width, height, RGB bytes)
+    #[serde(skip)] pub frame: Option<(usize, usize, Vec<u8>)>,
+}
+
+/// reads a binary PPM (P6, 255) as written by the runtime's --frame
+pub fn read_ppm(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    let b = std::fs::read(path).ok()?;
+    let mut fields = Vec::new();
+    let mut i = 0;
+    while fields.len() < 4 && i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
+        let s = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() { i += 1; }
+        fields.push(String::from_utf8_lossy(&b[s..i]).to_string());
+    }
+    if fields.len() < 4 || fields[0] != "P6" || fields[3] != "255" { return None; }
+    let (w, h): (usize, usize) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
+    let data = b.get(i + 1..i + 1 + w * h * 3)?.to_vec();
+    Some((w, h, data))
 }
 
 impl PlayReport {
@@ -90,7 +114,7 @@ pub fn runtime_binary(log: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
     let out = Command::new("gcc")
         .current_dir(&dir)
         .args(CFLAGS)
-        .args(["main.c", "kernel.c", "disc.c", "-o", "xbox-runtime.new"])
+        .args(["main.c", "kernel.c", "disc.c", "gpu.c", "crypto.c", "-o", "xbox-runtime.new"])
         .output()
         .map_err(|e| format!("could not run gcc: {e}"))?;
     if !out.status.success() {
@@ -140,7 +164,9 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
     std::fs::create_dir_all(&saves).map_err(|e| e.to_string())?;
     let report = run.join("report.json");
     let logf = run.join("run.log");
+    let framef = run.join("frame.ppm");
     let _ = std::fs::remove_file(&report);
+    let _ = std::fs::remove_file(&framef);
     log(format!("Playing on the native runtime for {seconds} s…"));
     let mut child = Command::new(&bin)
         .arg("--xbe").arg(&xbe_path)
@@ -149,6 +175,7 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
         .arg("--report").arg(&report)
         .arg("--log").arg(&logf)
         .arg("--saves").arg(&saves)
+        .arg("--frame").arg(&framef)
         .stdout(Stdio::null()).stderr(Stdio::null())
         .spawn().map_err(|e| format!("could not start the runtime: {e}"))?;
     // the runtime stops itself at the time limit; this is the backstop, and Cancel
@@ -167,6 +194,7 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
     let mut r: PlayReport = serde_json::from_str(&text).map_err(|e| format!("report: {e}"))?;
     name_hot(&mut r.hot, project);
     r.log = logf.clone();
+    r.frame = read_ppm(&framef);
     let all = std::fs::read_to_string(&logf).unwrap_or_default();
     r.tail = all.lines().filter(|l| !l.contains("(first call)")).rev().take(14).map(|s| s.to_string()).collect::<Vec<_>>();
     r.tail.reverse();

@@ -1,0 +1,296 @@
+/* The graphics chip (NV2A), as far as it goes so far: it reads the game's command stream (the push
+ * buffer) and does what the game waits on: semaphore releases (fences in memory), the reference
+ * counter, flips, the timer and the 60 Hz vertical blank interrupt. Drawing comes later; the method
+ * counts in the log say what the game asks for. */
+#define _GNU_SOURCE
+#include "xbox.h"
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+volatile u32 gpu_bytes;
+static volatile u32 flips, semas, vblanks, words, odd_cmds;
+static u32 counts[8][2048];
+static u32 subch_obj[8];
+static u32 sema_off, ch_sema_off, ch_sema_ctx;
+static u32 sema_seen[6];
+static int nsema_seen;
+
+#define REG(o) gpu[(o) / 4]
+static inline volatile u32 *ram(u32 phys) { return (volatile u32 *)(uintptr_t)(0x80000000u + (phys & 0x03FFFFFFu)); }
+
+/* NV_PMC_INTR_0: which units have an interrupt waiting (and enabled) */
+void gpu_update_pmc(void) {
+    if (!gpu) return;
+    u32 v = 0;
+    if (REG(0x2100) & REG(0x2140)) v |= 0x00000100;     /* PFIFO */
+    if (REG(0x400100) & REG(0x400140)) v |= 0x00001000; /* PGRAPH */
+    if (REG(0x600100) & REG(0x600140)) v |= 0x01000000; /* PCRTC: vertical blank */
+    REG(0x100) = v;
+}
+
+/* objects: a handle is found in the hash table (RAMHT) in instance memory (PRAMIN, the GPU's
+ * window at +0x700000); its entry gives the object's place in PRAMIN. A DMA object's words:
+ * [0] class and the low 12 bits of the base (bits 20-31), [1] limit, [2] the base's page. */
+static u32 ctx_dma[16];   /* kelvin SET_CONTEXT_DMA_* (0x180 + 4n): handles */
+static u32 object_inst(u32 handle) {
+    u32 ht = ((REG(0x2210) >> 4) & 0x1F) << 12;          /* NV_PFIFO_RAMHT base */
+    u32 bits = ((REG(0x2210) >> 16) & 3) + 12;           /* size: 4K << n bytes */
+    u32 size = 1u << bits;
+    if (!ht && !size) return 0;
+    volatile u32 *pr = gpu + 0x700000 / 4;
+    /* a straight scan of the table: small, and no hash to get wrong */
+    for (u32 o = ht; o < ht + size && o < 0x100000; o += 8)
+        if (pr[o / 4] == handle && (pr[o / 4 + 1] & 0x80000000u)) return (pr[o / 4 + 1] & 0xFFFF) << 4;
+    for (u32 o = 0; o < 0x100000; o += 8)                 /* not where RAMHT says: look everywhere */
+        if (pr[o / 4] == handle && (pr[o / 4 + 1] & 0x80000000u)) return (pr[o / 4 + 1] & 0xFFFF) << 4;
+    return 0xFFFFFFFFu;
+}
+static u32 dma_base(u32 handle) {
+    static u32 last_h = 0xFFFFFFFFu, last_b;
+    if (handle == last_h) return last_b;
+    u32 inst = object_inst(handle);
+    u32 b = 0;
+    if (inst != 0xFFFFFFFFu) {
+        volatile u32 *o = gpu + (0x700000 + inst) / 4;
+        b = (o[2] & 0xFFFFF000u) | (o[0] >> 20);
+        rt_log("gpu: DMA object %08X at PRAMIN+%05X: class %03X, base %08X, limit %08X", handle, inst, o[0] & 0xFFF, b, o[1]);
+    } else rt_log("gpu: DMA object %08X not found", handle);
+    last_h = handle;
+    last_b = b;
+    return b;
+}
+
+/* ---- render target and clears (kelvin) */
+static u32 surf_clip_h, surf_clip_v, surf_format, surf_pitch, surf_color_off, clear_color, clear_h, clear_v;
+static volatile u32 clears;
+static u32 done_fb, done_pitch, done_bpp, done_w, done_h;   /* the last finished frame */
+static int surf_bpp(void) { u32 f = surf_format & 0xF; return (f >= 1 && f <= 3) ? 2 : (f == 9 ? 1 : (f == 0xA ? 2 : 4)); }
+static void clear_surface(u32 flags) {
+    if (!(flags & 0xF0)) return;                       /* depth/stencil only */
+    { static u32 seen[8]; static int ns; int k; for (k = 0; k < ns && seen[k] != clear_color; k++) ;
+      if (k == ns && ns < 8) { seen[ns++] = clear_color; rt_log("gpu: clear to colour %08X (flags %02X, %ux%u, format %X)", clear_color, flags, (clear_h >> 16) + 1, (clear_v >> 16) + 1, surf_format); } }
+    if (((surf_format >> 8) & 0xF) == 2) return;      /* swizzled targets: not yet */
+    u32 pitch = surf_pitch & 0xFFFF;
+    if (!pitch) return;
+    u32 base = dma_base(ctx_dma[(0x194 - 0x180) / 4]) + surf_color_off;
+    u32 x1 = clear_h & 0xFFFF, x2 = clear_h >> 16, y1 = clear_v & 0xFFFF, y2 = clear_v >> 16;
+    if (x2 < x1 || y2 < y1 || x2 > 4096 || y2 > 4096) return;
+    int bpp = surf_bpp();
+    u32 mask = (flags & 0x10 ? 0x00FF0000u : 0) | (flags & 0x20 ? 0x0000FF00u : 0) | (flags & 0x40 ? 0x000000FFu : 0) | (flags & 0x80 ? 0xFF000000u : 0);
+    for (u32 y = y1; y <= y2; y++) {
+        u8 *row = (u8 *)ram(base + y * pitch);
+        if (bpp == 4) {
+            u32 *px = (u32 *)row;
+            for (u32 x = x1; x <= x2; x++) px[x] = (px[x] & ~mask) | (clear_color & mask);
+        } else if (bpp == 2) {
+            u16 c = (u16)(((clear_color >> 8) & 0xF800) | ((clear_color >> 5) & 0x07E0) | ((clear_color >> 3) & 0x001F));
+            u16 *px = (u16 *)row;
+            for (u32 x = x1; x <= x2; x++) px[x] = c;
+        }
+    }
+    clears++;
+}
+
+static void method(int sc, u32 m, u32 v) {
+    if (m >= 0x180 && m < 0x1C0) ctx_dma[(m - 0x180) / 4] = v;
+    counts[sc][(m >> 2) & 2047]++;
+    switch (m) {
+    case 0x0000: subch_obj[sc] = v; break;                          /* bind an object to the subchannel */
+    case 0x0050: REG(0x800048) = v; break;                          /* SET_REFERENCE: the channel's REF */
+    case 0x0064: ch_sema_off = v; break;                            /* channel semaphore offset */
+    case 0x0060: ch_sema_ctx = v; break;                            /* channel semaphore DMA object */
+    case 0x006C: *ram(dma_base(ch_sema_ctx) + ch_sema_off) = v; semas++; break;   /* … release */
+    case 0x1D6C:                                                    /* kelvin: SET_SEMAPHORE_OFFSET */
+        sema_off = v;
+        if (nsema_seen < 6) {
+            int dup = 0;
+            for (int i = 0; i < nsema_seen; i++) if (sema_seen[i] == v) dup = 1;
+            if (!dup) sema_seen[nsema_seen++] = v;
+        }
+        break;
+    case 0x1D70: *ram(dma_base(ctx_dma[(0x1A4 - 0x180) / 4]) + sema_off) = v; semas++; break;   /* BACK_END_WRITE_SEMAPHORE_RELEASE */
+    case 0x0130:                                                    /* FLIP_STALL: a frame is done */
+        flips++;
+        if ((surf_pitch & 0xFFFF) && ((surf_format >> 8) & 0xF) != 2) {
+            done_fb = dma_base(ctx_dma[(0x194 - 0x180) / 4]) + surf_color_off;
+            done_pitch = surf_pitch & 0xFFFF;
+            done_bpp = surf_bpp();
+            done_w = surf_clip_h >> 16;
+            done_h = surf_clip_v >> 16;
+        }
+        break;
+    case 0x0200: surf_clip_h = v; break;
+    case 0x0204: surf_clip_v = v; break;
+    case 0x0208: surf_format = v; break;
+    case 0x020C: surf_pitch = v; break;
+    case 0x0210: surf_color_off = v; break;
+    case 0x1D90: clear_color = v; break;
+    case 0x1D98: clear_h = v; break;
+    case 0x1D9C: clear_v = v; break;
+    case 0x1D94: clear_surface(v); break;
+    }
+}
+
+/* the push buffer between GET and PUT, in physical memory */
+static int trace = -1;
+static void run_fifo(void) {
+    if (trace < 0) trace = getenv("XR_FIFO_TRACE") ? atoi(getenv("XR_FIFO_TRACE")) : 0;
+    /* PUT and GET are in two places: NV_USER (channel 0, +0x40/+0x44) and PFIFO's CACHE1 DMA_PUT/GET
+     * (0x3240/0x3244). The game may set either; whichever changed since we last wrote them wins. */
+    static u32 my_put, my_get;
+    volatile u32 *user = gpu + 0x800000 / 4;
+    if (user[0x40 / 4] != my_put) my_put = user[0x40 / 4];
+    else if (REG(0x3240) != my_put) my_put = REG(0x3240);
+    if (user[0x44 / 4] != my_get) my_get = user[0x44 / 4];
+    else if (REG(0x3244) != my_get) my_get = REG(0x3244);
+    user[0x40 / 4] = REG(0x3240) = my_put;
+    u32 put = my_put, get = my_get, ret = 0;
+    if (put == get) { user[0x44 / 4] = REG(0x3244) = get; return; }
+    u32 n0 = words;
+    for (int budget = 1 << 22; get != put && budget > 0; budget--) {
+        u32 cmd = *ram(get);
+        get += 4;
+        if (trace > 0 && (((cmd & 0xE0000003u) == 0x20000000u) || (cmd & 3))) { trace--; rt_log("fifo: at %08X cmd %08X (put %08X)", get - 4, cmd, put); }
+        if ((cmd & 0xE0000003u) == 0x20000000u) { get = cmd & 0x1FFFFFFCu; continue; }  /* old jump */
+        if ((cmd & 3) == 1) { get = cmd & ~3u; continue; }                                /* jump */
+        if ((cmd & 3) == 2) { ret = get; get = cmd & ~3u; continue; }                     /* call */
+        if (cmd == 0x00020000u) { get = ret; continue; }                                  /* return */
+        u32 kind = cmd & 0xE0030003u;
+        if (kind == 0 || kind == 0x40000000u) {                    /* methods: increasing / same one */
+            u32 m = cmd & 0x1FFC, sc = (cmd >> 13) & 7, n = (cmd >> 18) & 0x7FF;
+            for (u32 i = 0; i < n; i++) {
+                u32 v = *ram(get);
+                get += 4;
+                method((int)sc, kind ? m : m + i * 4, v);
+            }
+            words += n + 1;
+            continue;
+        }
+        odd_cmds++;
+    }
+    gpu_bytes += (words - n0) * 4;
+    my_get = get;
+    user[0x44 / 4] = REG(0x3244) = get;
+}
+
+static u64 now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
+}
+
+void *gpu_thread(void *arg) {
+    (void)arg;
+    /* the interrupt handler runs here: it needs a processor block like any Xbox thread */
+    KThreadInfo *t = calloc(1, sizeof *t);
+    thread_setup_current(t, 0, 0);
+    u64 start = now_ns(), next_vb = start + 16666667ull;
+    u32 line = 0;
+    while (!quitting) {
+        /* idle: write-back flush done, FIFO cache empty, run-out empty, pusher not busy, graphics idle */
+        if (REG(0x100410) & 0x10000) REG(0x100410) &= ~0x10000u;
+        REG(0x3214) |= 0x10;
+        REG(0x2400) |= 0x10;
+        REG(0x3220) &= ~0x10u;
+        REG(0x400700) = 0;
+        run_fifo();
+        u64 now = now_ns(), ns = now - start;
+        {   /* APU: the 48 kHz sample counter (XR_APU_DELAY_MS to start it late, for testing) */
+            static long delay = -1;
+            /* off until the audio chip is emulated: games' sound code expects more of it than a clock */
+            if (delay < 0) delay = getenv("XR_APU_DELAY_MS") ? atol(getenv("XR_APU_DELAY_MS")) : 0x7FFFFFFF;
+            u64 d = (u64)delay * 1000000ull;
+            *(volatile u32 *)(uintptr_t)0xFE820010u = ns > d ? (u32)((ns - d) * 48 / 1000000) : 0;
+        }
+        REG(0x9400) = (u32)(ns << 5);           /* NV_PTIMER_TIME_0/1 */
+        REG(0x9410) = (u32)(ns >> 27);
+        line = (line + 7) % 525;
+        REG(0x600808) = line;                   /* NV_PCRTC_RASTER: the beam moves */
+        if (now >= next_vb) {
+            next_vb += 16666667ull;
+            if (now > next_vb + 100000000ull) next_vb = now + 16666667ull;
+            vblanks++;
+            if (vblanks % 60 == 0) gpu_save_frame();   /* once a second: the latest picture */
+            REG(0x600100) |= 1;
+            gpu_update_pmc();
+            if (REG(0x100) & 0x01000000) {
+                u8 old = *(u8 *)(t->kpcr + 0x24);
+                *(u8 *)(t->kpcr + 0x24) = 0x1B;    /* device level while the handler runs */
+                cpu_take();
+                kernel_interrupt(0x33);            /* the GPU is IRQ 3 */
+                cpu_give();
+                *(u8 *)(t->kpcr + 0x24) = old;
+            }
+        }
+        usleep(100);
+    }
+    return NULL;
+}
+
+/* ---- the picture on the TV: the frame buffer the display reads (PCRTC_START, or the one the game
+ * gave AvSetDisplayMode), saved as a PPM image */
+static u32 disp_fb, disp_pitch, disp_format;
+void gpu_display_mode(u32 fb, u32 pitch, u32 format) { disp_fb = fb; disp_pitch = pitch; disp_format = format; }
+const char *frame_path;
+static u32 frames_saved;
+void gpu_save_frame(void) {
+    if (!frame_path) return;
+    u32 start, pitch, w, h;
+    int bpp;
+    if (done_fb && done_w && done_h && done_w <= 1920 && done_h <= 1080) {
+        start = done_fb; pitch = done_pitch; bpp = (int)done_bpp; w = done_w; h = done_h;
+    } else {
+        start = REG(0x600800) ? REG(0x600800) : disp_fb;
+        pitch = disp_pitch ? disp_pitch : 640 * 4;
+        if (!start) return;
+        w = pitch >= 1920 * 4 ? 1920 : pitch >= 1280 * 4 ? 1280 : pitch >= 720 * 4 ? 720 : pitch >= 640 * 4 ? 640 : pitch >= 1280 * 2 ? 1280 : pitch / 2;
+        bpp = pitch / w >= 4 ? 4 : 2;
+        h = w == 1920 ? 1080 : w == 1280 ? 720 : 480;
+    }
+    char tmp[600];
+    snprintf(tmp, sizeof tmp, "%s.tmp", frame_path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%u %u\n255\n", w, h);
+    static u8 line[1920 * 3];
+    for (u32 y = 0; y < h; y++) {
+        const u8 *row = (const u8 *)ram(start + y * pitch);
+        for (u32 x = 0; x < w; x++) {
+            if (bpp == 4) { line[x * 3] = row[x * 4 + 2]; line[x * 3 + 1] = row[x * 4 + 1]; line[x * 3 + 2] = row[x * 4]; }
+            else {
+                u16 c = ((const u16 *)row)[x];
+                line[x * 3] = (u8)((c >> 11) << 3); line[x * 3 + 1] = (u8)(((c >> 5) & 63) << 2); line[x * 3 + 2] = (u8)((c & 31) << 3);
+            }
+        }
+        fwrite(line, 3, w, f);
+    }
+    fclose(f);
+    rename(tmp, frame_path);
+    frames_saved++;
+}
+
+u32 gpu_stat(int which) { return which == 0 ? flips : which == 1 ? vblanks : clears; }
+
+void gpu_summary(void) {
+    gpu_save_frame();
+    rt_log("gpu: %u command words, %u semaphores, %u flips, %u vblanks, %u odd commands", words, semas, flips, vblanks, odd_cmds);
+    rt_log("gpu: %u clears; display at %08X (format %u, pitch %u); last frame %08X %ux%u pitch %u", clears,
+           REG(0x600800) ? REG(0x600800) : disp_fb, disp_format, disp_pitch, done_fb, done_w, done_h, done_pitch);
+    if (nsema_seen) {
+        char b[120]; int n = 0;
+        for (int i = 0; i < nsema_seen; i++) n += snprintf(b + n, sizeof b - n, " %08X", sema_seen[i]);
+        rt_log("gpu: semaphore offsets%s", b);
+    }
+    for (int k = 0; k < 16; k++) {
+        int bs = -1, bm = 0;
+        for (int s = 0; s < 8; s++)
+            for (int m = 0; m < 2048; m++)
+                if (counts[s][m] && (bs < 0 || counts[s][m] > counts[bs][bm])) { bs = s; bm = m; }
+        if (bs < 0) break;
+        rt_log("gpu: subchannel %d (object %08X) method 0x%04X × %u", bs, subch_obj[bs], bm * 4, counts[bs][bm]);
+        counts[bs][bm] = 0;
+    }
+}

@@ -186,6 +186,7 @@ pub struct App {
     play_rx: Option<Receiver<Result<crate::play::PlayReport, String>>>,
     play_for: Option<PathBuf>,
     play_report: Option<(PathBuf, Result<crate::play::PlayReport, String>)>,
+    play_frame: Option<egui::TextureHandle>,
     play_secs: u32,
     play_cancel: Arc<AtomicBool>,
 }
@@ -203,7 +204,7 @@ impl App {
             strsym: None, str_filter: String::new(), str_symbols: false,
             hex: None, hex_section: None, hex_goto: String::new(), hex_scroll: None,
             notes: Default::default(), note_draft: String::new(), note_for: None, toast: None, lang: Lang::C,
-            play_rx: None, play_for: None, play_report: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
+            play_rx: None, play_for: None, play_report: None, play_frame: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
         };
         a.scan();
         a
@@ -1256,8 +1257,8 @@ impl App {
                         ui.label(bold(format!("Running {} on the native runtime…", g.info.title), 17.0).color(TEXT));
                         if ui.small_button("Stop").clicked() { self.play_cancel.store(true, Ordering::Relaxed); }
                     });
-                    ui.label(RichText::new(format!("It stops by itself after {} s and reports how far it got. (Graphics and sound are not shown yet: \
-                        this is the loader and kernel milestone.)", self.play_secs)).color(TEXT_DIM));
+                    ui.label(RichText::new(format!("It stops by itself after {} s and reports how far it got. (Sound is not played yet, and the \
+                        graphics stand-in shows the last frame without drawing triangles.)", self.play_secs)).color(TEXT_DIM));
                 });
                 ui.add_space(16.0);
             }
@@ -1286,10 +1287,26 @@ impl App {
                         stat(ui, "files opened", &r.files.iter().filter(|f| f.found).count().to_string(), LIME);
                         stat(ui, "threads", &r.threads.to_string(), TEXT);
                         stat(ui, "GPU commands", &fmt_size(r.hardware.gpu_command_bytes), if r.hardware.gpu_command_bytes > 0 { GREEN } else { TEXT_DIM });
+                        stat(ui, "frames finished", &r.hardware.frames.to_string(), if r.hardware.frames > 0 { GREEN } else { TEXT_DIM });
                         let m = r.missing();
                         stat(ui, "kernel calls still to write", &m.len().to_string(), if m.is_empty() { GREEN } else { AMBER });
                     });
                     ui.add_space(8.0);
+                    if let Some(t) = &self.play_frame {
+                        ui.horizontal(|ui| {
+                            let s = t.size_vec2();
+                            let w = 320.0f32.min(ui.available_width());
+                            ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(w, w * s.y / s.x.max(1.0))).corner_radius(6.0));
+                            ui.vertical(|ui| {
+                                ui.label(bold("Last frame", 14.0).color(TEXT));
+                                ui.label(RichText::new(format!("{}×{} · {} frames · {} screen clears · {} vblanks", s.x as u32, s.y as u32,
+                                    r.hardware.frames, r.hardware.clears, r.hardware.vblanks)).size(12.0).color(TEXT_DIM));
+                                ui.label(RichText::new("The GPU stand-in runs the game's command lists, fences and screen clears; it does not draw \
+                                    triangles yet, so the picture is the cleared screen.").size(12.0).color(TEXT_DIM));
+                            });
+                        });
+                        ui.add_space(8.0);
+                    }
                     ui.columns(2, |cols| {
                         cols[0].label(bold("Where the code spends its time", 14.0).color(TEXT));
                         for h in r.hot.iter().take(6) {
@@ -1326,6 +1343,13 @@ impl App {
                     Ok(r) => { let m = r.headline(); self.log.push(format!("Play: {m}")); self.say(&m, r.status == "crashed"); }
                     Err(e) => { self.log.push(format!("Play failed: {e}")); self.say("Play failed", true); }
                 }
+                self.play_frame = match &r {
+                    Ok(crate::play::PlayReport { frame: Some((w, h, rgb)), .. }) => {
+                        let img = egui::ColorImage::from_rgb([*w, *h], rgb);
+                        Some(ctx.load_texture("play-frame", img, egui::TextureOptions::LINEAR))
+                    }
+                    _ => None,
+                };
                 self.play_report = Some((p, r));
                 self.play_rx = None;
             }

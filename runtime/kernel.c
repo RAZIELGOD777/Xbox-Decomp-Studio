@@ -169,7 +169,22 @@ static int deadline_from(u32 ptimeout, struct timespec *dl) {
 }
 
 /* wait for one (any=1: any of; any=0: all of) dispatcher objects; returns index, or ST_TIMEOUT */
+static u32 wait_objs_locked(u32 *objs, int n, int any, u32 ptimeout);
 static u32 wait_objs(u32 *objs, int n, int any, u32 ptimeout) {
+    /* a satisfied wait does not block: keep the CPU (as the Xbox does) */
+    pthread_mutex_lock(&big);
+    if (any) {
+        for (int i = 0; i < n; i++)
+            if (objs[i] && obj_signaled(objs[i])) { obj_take(objs[i]); pthread_mutex_unlock(&big); return (u32)i; }
+    }
+    pthread_mutex_unlock(&big);
+    if (ptimeout) { i64 t; memcpy(&t, P(ptimeout), 8); if (t == 0) return wait_objs_locked(objs, n, any, ptimeout); }
+    cpu_give();
+    u32 r = wait_objs_locked(objs, n, any, ptimeout);
+    cpu_take();
+    return r;
+}
+static u32 wait_objs_locked(u32 *objs, int n, int any, u32 ptimeout) {
     struct timespec dl;
     int has = deadline_from(ptimeout, &dl);
     pthread_mutex_lock(&big);
@@ -286,13 +301,15 @@ K(KeDelayExecutionThread) {
     i64 t;
     memcpy(&t, P(a[2]), 8);
     i64 rel = t < 0 ? -t : (i64)(t - (i64)system_time());
+    cpu_give();
     if (rel > 0) { struct timespec s = {rel / 10000000, (rel % 10000000) * 100}; nanosleep(&s, NULL); }
     else sched_yield();
+    cpu_take();
     if (quitting) pthread_exit(NULL);
     return ST_OK;
 }
 K(KeStallExecutionProcessor) { usleep(a[0]); return 0; }
-K(NtYieldExecution) { UNUSED; sched_yield(); return ST_OK; }
+K(NtYieldExecution) { UNUSED; cpu_give(); sched_yield(); cpu_take(); return ST_OK; }
 K(KeTickCountUpdate) { UNUSED; return 0; }
 
 /* --- irql (one processor; levels only matter to the game's own checks) */
@@ -470,7 +487,11 @@ static pthread_mutex_t *cs_lock(u32 addr) {
 K(RtlInitializeCriticalSection) { obj_init(a[0], D_SYNC_EVENT, 0, 16); I32(a[0] + 0x10) = -1; U32(a[0] + 0x14) = 0; U32(a[0] + 0x18) = 0; cs_lock(a[0]); return 0; }
 K(RtlEnterCriticalSection) {
     pthread_mutex_t *m = cs_lock(a[0]);
-    while (pthread_mutex_trylock(m)) { if (quitting) pthread_exit(NULL); usleep(50); }
+    if (pthread_mutex_trylock(m)) {
+        cpu_give();   /* its owner needs the CPU to leave it */
+        while (pthread_mutex_trylock(m)) { if (quitting) pthread_exit(NULL); usleep(50); }
+        cpu_take();
+    }
     I32(a[0] + 0x10) += 1; U32(a[0] + 0x14) += 1; U32(a[0] + 0x18) = A(cur_thread->kthread);
     return 0;
 }
@@ -537,7 +558,7 @@ K(PsCreateSystemThread) {
     u32 b[10] = {a[0], 0, 0, 0, a[1], a[2], a[3], 0, a[4], 0};
     return k_PsCreateSystemThreadEx(b);
 }
-K(PsTerminateSystemThread) { UNUSED; rt_log("thread %u ended", cur_thread ? cur_thread->id : 0); if (cur_thread) { thread_leaving(); kernel_thread_exited(cur_thread->kthread); } pthread_exit(NULL); return 0; }
+K(PsTerminateSystemThread) { UNUSED; rt_log("thread %u ended", cur_thread ? cur_thread->id : 0); if (cur_thread) { thread_leaving(); kernel_thread_exited(cur_thread->kthread); } cpu_give(); pthread_exit(NULL); return 0; }
 K(KeSetBasePriorityThread) { UNUSED; return 0; }
 K(KeSetPriorityThread) { UNUSED; return 8; }
 K(KeQueryBasePriorityThread) { UNUSED; return 0; }
@@ -628,7 +649,7 @@ static void *dpc_thread(void *arg) {
             *(u8 *)P(d.dpc + 2) = 0;
             u32 fn = U32(d.dpc + 0x0C), ctx = U32(d.dpc + 0x10);
             pthread_mutex_unlock(&big);
-            if (fn) ((void(STDCALL *)(u32, u32, u32, u32))P(fn))(d.dpc, ctx, d.a1, d.a2);
+            if (fn) { cpu_take(); ((void(STDCALL *)(u32, u32, u32, u32))P(fn))(d.dpc, ctx, d.a1, d.a2); cpu_give(); }
             pthread_mutex_lock(&big);
         }
         struct timespec ts;
@@ -643,8 +664,27 @@ static void *dpc_thread(void *arg) {
 
 /* --- interrupts: accepted, not raised yet (the GPU's vblank comes with graphics) */
 K(KeInitializeInterrupt) { memset(P(a[0]), 0, 0x70); U32(a[0]) = a[1]; U32(a[0] + 4) = a[2]; U32(a[0] + 8) = a[3]; return 0; }
-K(KeConnectInterrupt) { UNUSED; return 1; }
-K(KeDisconnectInterrupt) { UNUSED; return 1; }
+static u32 interrupts[16];
+static int ninterrupts;
+K(KeConnectInterrupt) {
+    pthread_mutex_lock(&big);
+    if (ninterrupts < 16) interrupts[ninterrupts++] = a[0];
+    pthread_mutex_unlock(&big);
+    rt_log("interrupt connected: vector 0x%02X, handler 0x%08X", U32(a[0] + 8), U32(a[0]));
+    return 1;
+}
+void kernel_interrupt(u32 vector) {
+    for (int i = 0; i < ninterrupts; i++) {
+        u32 k = interrupts[i];
+        if (k && U32(k + 8) == vector) ((u8(STDCALL *)(u32, u32))P(U32(k)))(k, U32(k + 4));
+    }
+}
+K(KeDisconnectInterrupt) {
+    pthread_mutex_lock(&big);
+    for (int i = 0; i < ninterrupts; i++) if (interrupts[i] == a[0]) interrupts[i] = 0;
+    pthread_mutex_unlock(&big);
+    return 1;
+}
 K(HalGetInterruptVector) { if (a[1]) *(u8 *)P(a[1]) = (u8)(0x1C - a[0]); return 0x30 + a[0]; }
 K(KeSynchronizeExecution) { return ((u32(STDCALL *)(u32))P(a[1]))(a[2]); }
 
@@ -949,6 +989,7 @@ K(AvSetSavedDataAddress) { UNUSED; return 0; }
 static u32 framebuffer;
 K(AvSetDisplayMode) {
     /* (RegisterBase, Step, Mode, Format, Pitch, FrameBuffer) */
+    gpu_display_mode(a[5], a[4], a[3]);
     if (a[5] != framebuffer) { framebuffer = a[5]; rt_log("video: display mode 0x%08X, format %u, pitch %u, frame buffer 0x%08X", a[2], a[3], a[4], a[5]); }
     return 0;
 }
@@ -1084,6 +1125,25 @@ K(RtlUnwind) {
 }
 K(RtlGetCallersAddress) { if (a[0]) U32(a[0]) = 0; if (a[1]) U32(a[1]) = 0; return 0; }
 K(RtlCaptureContext) { memset(P(a[0]), 0, 0x2CC); return 0; }
+/* --- crypto (crypto.c) and the network PHY (no cable plugged in) */
+K(XcSHAInit) { sha_init(P(a[0])); return 0; }
+K(XcSHAUpdate) { sha_update(P(a[0]), P(a[1]), a[2]); return 0; }
+K(XcSHAFinal) { sha_final(P(a[0]), P(a[1])); return 0; }
+K(XcRC4Key) { rc4_key(P(a[0]), a[1], P(a[2])); return 0; }
+K(XcRC4Crypt) { rc4_crypt(P(a[0]), a[1], P(a[2])); return 0; }
+/* XcHMAC(Key, KeyLen, Data1, Len1, Data2, Len2, Digest) */
+K(XcHMAC) { hmac_sha1(P(a[0]), a[1], P(a[2]), a[3], P(a[4]), a[5], P(a[6])); return 0; }
+K(PhyInitialize) { UNUSED; return ST_OK; }
+K(PhyGetLinkState) { UNUSED; return 0; }   /* no link */
+/* IoQueryVolumeInformation(FileObject, Class, Length, Info*, ReturnedLength*): like the Nt one */
+K(IoQueryVolumeInformation) {
+    u32 b[5] = {0, 0, a[3], a[2], a[1]};
+    u32 io[2];
+    b[1] = A(io);
+    u64 r = k_NtQueryVolumeInformationFile(b);
+    if (a[4]) U32(a[4]) = a[2];
+    return r;
+}
 K(RtlRip) { char d[200]; snprintf(d, sizeof d, "the game failed a check: %s %s", a[1] ? (char *)P(a[1]) : "", a[2] ? (char *)P(a[2]) : ""); finish("crashed", d); return 0; }
 K(RtlAssert) { char d[300]; snprintf(d, sizeof d, "assertion failed: %s (%s:%u)", (char *)P(a[0]), (char *)P(a[1]), a[2]); rt_log("%s", d); return 0; }
 
@@ -1229,6 +1289,8 @@ void kernel_init(void) {
     R(RtlMultiByteToUnicodeN); R(RtlUnicodeToMultiByteN); R(RtlNtStatusToDosError);
     R(RtlTimeToTimeFields); R(RtlTimeFieldsToTime); R(RtlUnwind); R(RtlGetCallersAddress); R(RtlCaptureContext);
     R(RtlRip); R(RtlAssert);
+    R(XcSHAInit); R(XcSHAUpdate); R(XcSHAFinal); R(XcRC4Key); R(XcRC4Crypt); R(XcHMAC);
+    R(PhyInitialize); R(PhyGetLinkState); R(IoQueryVolumeInformation);
     pthread_t t;
     pthread_create(&t, NULL, ticker, NULL);
     pthread_create(&t, NULL, dpc_thread, NULL);

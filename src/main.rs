@@ -97,6 +97,8 @@ fn main() -> eframe::Result<()> {
                 if r.status == "crashed" { println!("  {}", r.detail); }
                 println!("  {} kernel functions used ({} calls), {} files opened, {} threads, {} bytes of GPU commands",
                     r.kernel_calls.len(), r.kernel_calls_total, r.files.iter().filter(|f| f.found).count(), r.threads, r.hardware.gpu_command_bytes);
+                println!("  GPU: {} frames finished, {} screen clears, {} vblanks{}", r.hardware.frames, r.hardware.clears, r.hardware.vblanks,
+                    if r.frame.is_some() { format!("; last frame saved to {}", r.log.with_file_name("frame.ppm").display()) } else { String::new() });
                 let m = r.missing();
                 if !m.is_empty() { println!("  not written yet: {}", m.join(", ")); }
                 for h in r.hot.iter().take(5) { println!("  hot {} {:5.1}% {}", h.eip, h.share * 100.0, h.function); }

@@ -29,7 +29,8 @@ Xbe xbe;
 const char *game_path = "";
 const char *saves_dir = "";
 volatile int quitting;
-static volatile u32 port_writes, port_reads, gpu_bytes;
+static volatile u32 port_writes, port_reads;
+static volatile u32 last_regs[9];   /* the last sample of the game code, for the log */
 static const char *report_path;
 static double seconds_limit = 20;
 static struct timespec t0;
@@ -137,10 +138,11 @@ static void json_str(FILE *o, const char *s) {
     fputc('"', o);
 }
 
-static int mapped_ok[4];
+static int mapped_ok[8];
+volatile u32 *gpu;   /* our view of the GPU registers (0xFD000000) */
 static int region_written(u32 start, u32 size) {
     if (!mapped_ok[start == 0xFD000000u ? 0 : 1]) return 0;
-    const u32 *p = (const u32 *)(uintptr_t)start;
+    const u32 *p = start == 0xFD000000u ? (const u32 *)gpu : (const u32 *)(uintptr_t)start;
     int n = 0;
     for (u32 i = 0; i < size / 4; i += 16) if (p[i]) n++;
     return n;
@@ -193,12 +195,23 @@ void finish(const char *status, const char *detail) {
                 fprintf(o, "%s\n    {\"eip\": \"0x%08X\", \"share\": %.3f}", r ? "," : "", hot_eip[best], total ? (double)hot_n[best] / total : 0.0);
                 hot_n[best] = 0;
             }
-            fprintf(o, "\n  ],\n  \"hardware\": {\"gpu_words_written\": %d, \"apu_words_written\": %d, \"port_writes\": %u, \"port_reads\": %u, \"gpu_command_bytes\": %u}\n}\n",
-                    region_written(0xFD000000u, 0x1000000u), region_written(0xFE800000u, 0x80000u), port_writes, port_reads, gpu_bytes);
-            if (mapped_ok[0]) {
-                volatile u32 *r = (volatile u32 *)(uintptr_t)0xFD000000u;
-                rt_log("gpu regs: PMC_INTR %08X PMC_INTR_EN %08X PFIFO_INTR %08X PFIFO_INTR_EN %08X PGRAPH_INTR %08X PCRTC_INTR %08X",
-                       r[0x100 / 4], r[0x140 / 4], r[0x2100 / 4], r[0x2140 / 4], r[0x400100 / 4], r[0x600100 / 4]);
+            fprintf(o, "\n  ],\n  \"hardware\": {\"gpu_words_written\": %d, \"apu_words_written\": %d, \"port_writes\": %u, \"port_reads\": %u, \"gpu_command_bytes\": %u, \"frames\": %u, \"vblanks\": %u, \"clears\": %u}\n}\n",
+                    region_written(0xFD000000u, 0x1000000u), region_written(0xFE800000u, 0x80000u), port_writes, port_reads, gpu_bytes,
+                    gpu_stat(0), gpu_stat(1), gpu_stat(2));
+            rt_log("last sample: eip %08X eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X",
+                   last_regs[0], last_regs[1], last_regs[2], last_regs[3], last_regs[4], last_regs[5], last_regs[6], last_regs[7], last_regs[8]);
+            gpu_summary();
+            if (mapped_ok[1]) {   /* the audio processor's registers the game set */
+                char b[1200]; int n = 0, k = 0;
+                volatile u32 *ap = (volatile u32 *)(uintptr_t)0xFE800000u;
+                for (u32 i = 0; i < 0x80000 / 4 && k < 48; i++)
+                    if (ap[i] && i != 0x20010 / 4) { n += snprintf(b + n, sizeof b - n, " %05X=%08X", i * 4, ap[i]); k++; }
+                rt_log("apu regs:%s", b);
+            }
+            if (gpu) {
+                volatile u32 *r = gpu;
+                rt_log("gpu regs: PMC_INTR %08X PMC_INTR_EN %08X PFIFO_INTR %08X PFIFO_INTR_EN %08X PGRAPH_INTR %08X PGRAPH_INTR_EN %08X PCRTC_INTR %08X PCRTC_INTR_EN %08X PCRTC_START %08X",
+                       r[0x100 / 4], r[0x140 / 4], r[0x2100 / 4], r[0x2140 / 4], r[0x400100 / 4], r[0x400140 / 4], r[0x600100 / 4], r[0x600140 / 4], r[0x600800 / 4]);
             }
             fclose(o);
         }
@@ -258,9 +271,26 @@ static int emulate_io(ucontext_t *uc) {
 
 /* GPU registers with side effects: their pages are read-only, so a write faults here. We let that one
  * instruction run (page writable, single step), then apply what the hardware does with the value. */
-static const u32 w1c_regs[] = {0xFD002100u, 0xFD400100u, 0xFD600100u, 0xFD400108u};   /* interrupt status: write 1 to clear */
-static const u32 trap_pages[] = {0xFD002000u, 0xFD400000u, 0xFD600000u};
-static __thread u32 trap_page, trap_snap[1024];
+static const u32 w1c_regs[] = {0x002100u, 0x400100u, 0x600100u, 0x400108u};   /* interrupt status: write 1 to clear */
+/* pages the game cannot touch without us: PMC (its interrupt summary is worked out when read),
+ * PFIFO, PGRAPH and PCRTC (their interrupt bits clear when written with 1) */
+static const u32 trap_pages[] = {0xFD000000u, 0xFD002000u, 0xFD400000u, 0xFD600000u};
+static __thread u32 trap_page, trap_addr, trap_write, trap_snap[1024];
+/* does this instruction store to memory? (the forms compilers use for device registers) */
+static int is_store(const u8 *p) {
+    while (*p == 0x66 || *p == 0xF0 || *p == 0x26 || *p == 0x2E || *p == 0x36 || *p == 0x3E || *p == 0x64 || *p == 0x65) p++;
+    u8 op = p[0], reg = (p[1] >> 3) & 7;
+    switch (op) {
+    case 0x88: case 0x89: case 0xC6: case 0xC7: case 0xA2: case 0xA3: case 0x86: case 0x87:
+    case 0x00: case 0x01: case 0x08: case 0x09: case 0x20: case 0x21: case 0x28: case 0x29: case 0x30: case 0x31:
+        return 1;
+    case 0x80: case 0x81: case 0x83: return reg != 7;          /* not cmp */
+    case 0xFE: case 0xFF: return reg <= 1;                     /* inc / dec */
+    case 0xF6: case 0xF7: return reg == 2 || reg == 3;         /* not / neg */
+    case 0x0F: return p[1] == 0xAB || p[1] == 0xB3 || p[1] == 0xBB || p[1] == 0xBA;   /* bts/btr/btc */
+    }
+    return 0;
+}
 static int mmio_trapped(u32 a) {
     for (unsigned i = 0; i < sizeof trap_pages / 4; i++) if ((a & ~0xFFFu) == trap_pages[i]) return 1;
     return 0;
@@ -268,12 +298,18 @@ static int mmio_trapped(u32 a) {
 static void mmio_protect(int on) {
     if (!mapped_ok[0]) return;
     for (unsigned i = 0; i < sizeof trap_pages / 4; i++)
-        mprotect((void *)(uintptr_t)trap_pages[i], 0x1000, on ? PROT_READ : PROT_READ | PROT_WRITE);
+        mprotect((void *)(uintptr_t)trap_pages[i], 0x1000, on ? PROT_NONE : PROT_READ | PROT_WRITE);
 }
 static int mmio_write_begin(ucontext_t *uc, u32 addr) {
-    if (!mmio_trapped(addr) || trap_page) return 0;
+    if (!mmio_trapped(addr) || trap_page || !gpu) return 0;
     trap_page = addr & ~0xFFFu;
-    memcpy(trap_snap, (void *)(uintptr_t)trap_page, 0x1000);
+    trap_addr = addr & ~3u;
+    {
+        u32 at = (u32)uc->uc_mcontext.gregs[REG_EIP];
+        trap_write = at >= xbe.base && at < xbe.base + xbe.image_size && is_store((const u8 *)(uintptr_t)at);
+    }
+    gpu_update_pmc();
+    memcpy(trap_snap, (const void *)(gpu + (trap_page - 0xFD000000u) / 4), 0x1000);
     mprotect((void *)(uintptr_t)trap_page, 0x1000, PROT_READ | PROT_WRITE);
     uc->uc_mcontext.gregs[REG_EFL] |= 0x100;   /* trap after this instruction */
     return 1;
@@ -283,14 +319,15 @@ static void on_trap(int sig, siginfo_t *si, void *ctx) {
     ucontext_t *uc = ctx;
     uc->uc_mcontext.gregs[REG_EFL] &= ~0x100;
     if (!trap_page) return;
-    volatile u32 *pg = (volatile u32 *)(uintptr_t)trap_page;
+    volatile u32 *pg = gpu + (trap_page - 0xFD000000u) / 4;
     for (unsigned i = 0; i < sizeof w1c_regs / 4; i++) {
-        if ((w1c_regs[i] & ~0xFFFu) != trap_page) continue;
+        if (!trap_write || w1c_regs[i] != trap_addr - 0xFD000000u) continue;
         u32 k = (w1c_regs[i] & 0xFFF) / 4;
         u32 written = pg[k], old = trap_snap[k];
-        if (written != old) pg[k] = old & ~written;
+        pg[k] = old & ~written;
     }
-    mprotect((void *)(uintptr_t)trap_page, 0x1000, PROT_READ);
+    gpu_update_pmc();
+    mprotect((void *)(uintptr_t)trap_page, 0x1000, PROT_NONE);
     trap_page = 0;
 }
 
@@ -304,20 +341,82 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
              sig == SIGFPE ? "arithmetic fault" : sig == SIGBUS ? "bus error" : "signal", eip, (u32)(uintptr_t)si->si_addr,
              cur_thread ? cur_thread->id : 0);
     hot_add(eip);
+    {
+        greg_t *g = uc->uc_mcontext.gregs;
+        rt_log("crash registers: eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X",
+               (u32)g[REG_EAX], (u32)g[REG_EBX], (u32)g[REG_ECX], (u32)g[REG_EDX], (u32)g[REG_ESI], (u32)g[REG_EDI], (u32)g[REG_EBP], (u32)g[REG_ESP]);
+        u32 *sp = (u32 *)(uintptr_t)g[REG_ESP];
+        char b[200]; int n = 0;
+        for (int i = 0; i < 12; i++) n += snprintf(b + n, sizeof b - n, " %08X", sp[i]);
+        rt_log("crash stack:%s", b);
+    }
     finish("crashed", d);
 }
+
 
 static void on_sample(int sig, siginfo_t *si, void *ctx) {
     (void)sig; (void)si;
     ucontext_t *uc = ctx;
     u32 eip = uc->uc_mcontext.gregs[REG_EIP];
-    if (eip < 0xC0000000u) hot_add(eip);   /* the game's own code, not ours */
+    if (eip < 0xC0000000u) {               /* the game's own code, not ours */
+        hot_add(eip);
+        greg_t *g = uc->uc_mcontext.gregs;
+        last_regs[0] = eip; last_regs[1] = g[REG_EAX]; last_regs[2] = g[REG_EBX]; last_regs[3] = g[REG_ECX];
+        last_regs[4] = g[REG_EDX]; last_regs[5] = g[REG_ESI]; last_regs[6] = g[REG_EDI]; last_regs[7] = g[REG_EBP];
+        last_regs[8] = g[REG_ESP];
+    }
+}
+
+/* ---- the one CPU: a fair (ticket) lock */
+static pthread_mutex_t cpu_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cpu_c = PTHREAD_COND_INITIALIZER;
+static u32 cpu_next, cpu_serving;
+static volatile int cpu_waiting;
+static pthread_t cpu_owner;
+static volatile int cpu_owned;
+static __thread int cpu_depth;
+void cpu_take(void) {
+    if (cpu_depth++) return;
+    pthread_mutex_lock(&cpu_m);
+    u32 me = cpu_next++;
+    cpu_waiting++;
+    while (cpu_serving != me) pthread_cond_wait(&cpu_c, &cpu_m);
+    cpu_waiting--;
+    cpu_owner = pthread_self();
+    cpu_owned = 1;
+    pthread_mutex_unlock(&cpu_m);
+}
+void cpu_give(void) {
+    if (!cpu_depth || --cpu_depth) return;
+    pthread_mutex_lock(&cpu_m);
+    cpu_owned = 0;
+    cpu_serving++;
+    pthread_cond_broadcast(&cpu_c);
+    pthread_mutex_unlock(&cpu_m);
+}
+/* the time slice is over: if the thread is in game code and others wait, let them run */
+static void on_slice(int sig, siginfo_t *si, void *ctx) {
+    (void)sig; (void)si;
+    ucontext_t *uc = ctx;
+    u32 eip = uc->uc_mcontext.gregs[REG_EIP];
+    if (eip >= 0xC0000000u || cpu_depth != 1 || !cpu_waiting) return;
+    int saved = errno;
+    cpu_give();
+    cpu_take();
+    errno = saved;
 }
 
 static void *watchdog(void *arg) {
     (void)arg;
     while (!quitting) {
         usleep(2000);
+        static int slice;
+        if (++slice >= 3) {   /* about 5 ms */
+            slice = 0;
+            pthread_mutex_lock(&cpu_m);
+            if (cpu_owned && cpu_waiting) pthread_kill(cpu_owner, SIGUSR2);
+            pthread_mutex_unlock(&cpu_m);
+        }
         static int turn;
         pthread_mutex_lock(&live_lock);
         for (int k = 0; k < 64; k++) {
@@ -396,6 +495,7 @@ void thread_setup_current(KThreadInfo *t, u32 stack_top, u32 stack_size) {
     __asm__ volatile("movw %0, %%fs" ::"r"(sel));
     cur_thread = t;
     atomic_fetch_add(&nthreads, 1);
+    t->live_slot = live_add();   /* sampled for the hot-spot list (game threads and our DPC/GPU threads) */
 }
 
 typedef struct { u32 system_routine, start_routine, start_context; KThreadInfo *info; } Start;
@@ -409,12 +509,15 @@ static void *thread_main(void *arg) {
     pthread_getattr_np(pthread_self(), &a);
     pthread_attr_getstack(&a, &stk, &sz);
     thread_setup_current(s.info, (u32)(uintptr_t)stk + sz, sz);
-    rt_log("thread %u starts at 0x%08X", s.info->id, s.system_routine ? s.system_routine : s.start_routine);
-    s.info->live_slot = live_add();
+    rt_log("thread %u starts at 0x%08X (routine 0x%08X, context 0x%08X)", s.info->id, s.system_routine ? s.system_routine : s.start_routine,
+           s.start_routine, s.start_context);
+
+    cpu_take();
     if (s.system_routine)
         ((void(STDCALL *)(u32, u32))(uintptr_t)s.system_routine)(s.start_routine, s.start_context);
     else
         ((void(STDCALL *)(u32))(uintptr_t)s.start_routine)(s.start_context);
+    cpu_give();
     rt_log("thread %u returned", s.info->id);
     thread_leaving();
     kernel_thread_exited(s.info->kthread);
@@ -552,35 +655,22 @@ static void map_hardware(void) {
     struct { u32 a, n; const char *what; } w[] = {
         {0xFD000000u, 0x01000000u, "GPU registers"}, {0xFE800000u, 0x00080000u, "audio processor"},
         {0xFEC00000u, 0x00001000u, "AC97"}, {0xFED00000u, 0x00002000u, "USB"},
+        {0xFEF00000u, 0x00001000u, "network"},
     };
     for (unsigned i = 0; i < sizeof w / sizeof w[0]; i++) {
-        void *m = mmap((void *)(uintptr_t)w[i].a, w[i].n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        void *m;
+        if (i == 0) {
+            /* the GPU's registers: the game's view (some pages trapped) and our own untrapped view */
+            int fd = memfd_create("xbox-gpu", 0);
+            if (fd < 0 || ftruncate(fd, w[i].n)) { rt_log("could not make the GPU registers"); continue; }
+            m = mmap((void *)(uintptr_t)w[i].a, w[i].n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+            void *al = mmap(NULL, w[i].n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (al != MAP_FAILED) gpu = (volatile u32 *)al;
+        } else
+            m = mmap((void *)(uintptr_t)w[i].a, w[i].n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (m == MAP_FAILED || m != (void *)(uintptr_t)w[i].a) rt_log("could not map the %s window at 0x%08X", w[i].what, w[i].a);
         else mapped_ok[i] = 1;
     }
-}
-
-/* A stand-in for the graphics chip until real NV2A emulation: it answers at once. The cache flush bit
- * (NV_PFB_WBC) clears, and channel 0's command buffer is always fully read (GET = PUT). */
-
-static void *gpu_thread(void *arg) {
-    (void)arg;
-    volatile u32 *regs = (volatile u32 *)(uintptr_t)0xFD000000u;
-    if (!mapped_ok[0]) return NULL;
-    while (!quitting) {
-        u32 wbc = regs[0x100410 / 4];
-        if (wbc & 0x10000) regs[0x100410 / 4] = wbc & ~0x10000u;
-        /* the command FIFO is idle: cache empty, run-out queue empty, DMA pusher not busy; graphics idle */
-        if (!(regs[0x3214 / 4] & 0x10)) regs[0x3214 / 4] |= 0x10;
-        if (!(regs[0x2400 / 4] & 0x10)) regs[0x2400 / 4] |= 0x10;
-        if (regs[0x3220 / 4] & 0x10) regs[0x3220 / 4] &= ~0x10u;
-        if (regs[0x400700 / 4]) regs[0x400700 / 4] = 0;
-        volatile u32 *user = regs + 0x800000 / 4;       /* NV_USER, channel 0: PUT +0x40, GET +0x44 */
-        u32 put = user[0x40 / 4], get = user[0x44 / 4];
-        if (put != get) { gpu_bytes += (put - get) & 0x0FFFFFFF; user[0x44 / 4] = put; }
-        usleep(50);
-    }
-    return NULL;
 }
 
 static void *game_main(void *arg) {
@@ -593,9 +683,11 @@ static void *game_main(void *arg) {
     pthread_attr_getstack(&a, &stk, &sz);
     thread_setup_current(t, (u32)(uintptr_t)stk + sz, sz);
     game_thread_up = 1;
-    t->live_slot = live_add();
+
     rt_log("calling the game's entry point 0x%08X", xbe.entry);
+    cpu_take();
     ((void (*)(void))(uintptr_t)xbe.entry)();
+    cpu_give();
     /* the start-up code has handed over to the game's own threads: this one is done */
     rt_log("the start-up thread finished");
     thread_leaving();
@@ -642,6 +734,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--report") && i + 1 < argc) report_path = argv[++i];
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) log_path = argv[++i];
         else if (!strcmp(argv[i], "--saves") && i + 1 < argc) saves_dir = argv[++i];
+        else if (!strcmp(argv[i], "--frame") && i + 1 < argc) frame_path = argv[++i];
     }
     if (!xbe_path) {
         fprintf(stderr, "usage: xbox-runtime --xbe default.xbe --game <folder|iso> [--seconds N] [--report out.json] [--log file] [--saves dir]\n");
@@ -663,6 +756,10 @@ int main(int argc, char **argv) {
     sp.sa_sigaction = on_sample;
     sp.sa_flags = SA_SIGINFO | SA_RESTART;
     sigaction(SIGUSR1, &sp, NULL);
+    struct sigaction sl = {0};
+    sl.sa_sigaction = on_slice;
+    sl.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    sigaction(SIGUSR2, &sl, NULL);
     struct sigaction st = {0};
     st.sa_sigaction = on_trap;
     st.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -676,7 +773,7 @@ int main(int argc, char **argv) {
 
     pthread_t w;
     pthread_create(&w, NULL, watchdog, NULL);
-    pthread_create(&w, NULL, gpu_thread, NULL);
+    if (gpu) pthread_create(&w, NULL, gpu_thread, NULL);
     mmio_protect(1);
     pthread_attr_t a;
     pthread_attr_init(&a);

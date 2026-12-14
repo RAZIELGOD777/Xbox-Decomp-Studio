@@ -59,6 +59,29 @@ u32 thread_start(u32 system_routine, u32 start_routine, u32 start_context, u32 *
 void kernel_thread_exited(u8 *kthread);
 void thread_leaving(void);
 void rt_reboot(const void *launch_page);
+
+/* ---- the graphics chip (gpu.c) */
+extern volatile u32 *gpu;            /* our view of its registers: no traps */
+extern volatile u32 gpu_bytes;
+void *gpu_thread(void *arg);
+void gpu_update_pmc(void);
+void gpu_summary(void);
+u32 gpu_stat(int which);           /* 0 frames, 1 vblanks, 2 clears */
+void gpu_display_mode(u32 fb, u32 pitch, u32 format);
+void gpu_save_frame(void);
+extern const char *frame_path;     /* --frame: where the picture goes */
+void kernel_interrupt(u32 vector);
+
+/* one CPU: game code runs on one thread at a time, as on the Xbox. A thread holds the CPU while it
+ * runs game code and lets go when it blocks (waits, sleeps, yields) or its time slice ends. */
+void sha_init(void *ctx);
+void sha_update(void *ctx, const u8 *p, u32 n);
+void sha_final(void *ctx, u8 *out);
+void hmac_sha1(const u8 *key, u32 klen, const u8 *d1, u32 n1, const u8 *d2, u32 n2, u8 *out);
+void rc4_key(u8 *st, u32 klen, const u8 *key);
+void rc4_crypt(u8 *st, u32 n, u8 *data);
+void cpu_take(void);
+void cpu_give(void);   /* run the game's handler for an interrupt, if it connected one */
 extern __thread KThreadInfo *cur_thread;
 int thread_count(void);
 

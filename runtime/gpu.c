@@ -135,20 +135,41 @@ static void method(int sc, u32 m, u32 v) {
 }
 
 /* the push buffer between GET and PUT, in physical memory */
+/* ---- the audio processor's DSPs, for now only their command mailbox: DirectSound posts a command
+ * (e.g. "load this effects image") at offset 0x810 of the DSP's first scratch page and waits for the
+ * DSP's loader to clear it. Until the DSPs are emulated, commands are acknowledged straight away. */
+static void apu_tick(void) {
+    static u32 acks[2];
+    volatile u32 *apu = (volatile u32 *)(uintptr_t)0xFE800000u;
+    for (int d = 0; d < 2; d++) {                     /* GP (scratch table at 0x2040), EP (0x2048) */
+        u32 tbl = apu[(0x2040 + d * 8) / 4];
+        if (!tbl || tbl >= 0x04000000u) continue;
+        u32 page = *(volatile u32 *)ram(tbl);
+        if (!page || page >= 0x04000000u) continue;
+        volatile u32 *box = (volatile u32 *)ram(page + 0x810);
+        if (*box && *box < 0x100) {                   /* a command number, not other data */
+            if (acks[d]++ < 4) rt_log("apu: %s DSP command %u acknowledged", d ? "EP" : "GP", *box);
+            *box = 0;
+        }
+    }
+}
+
 static int trace = -1;
 static void run_fifo(void) {
     if (trace < 0) trace = getenv("XR_FIFO_TRACE") ? atoi(getenv("XR_FIFO_TRACE")) : 0;
     /* PUT and GET are in two places: NV_USER (channel 0, +0x40/+0x44) and PFIFO's CACHE1 DMA_PUT/GET
-     * (0x3240/0x3244). The game may set either; whichever changed since we last wrote them wins. */
-    static u32 my_put, my_get;
+     * (0x3240/0x3244). The game may set either: a register that changed since we last looked wins.
+     * The channel's PUT is only read here: writing it back could lose a PUT the game writes meanwhile. */
+    static u32 my_put, my_get, seen_uput, seen_rput, seen_uget, seen_rget;
     volatile u32 *user = gpu + 0x800000 / 4;
-    if (user[0x40 / 4] != my_put) my_put = user[0x40 / 4];
-    else if (REG(0x3240) != my_put) my_put = REG(0x3240);
-    if (user[0x44 / 4] != my_get) my_get = user[0x44 / 4];
-    else if (REG(0x3244) != my_get) my_get = REG(0x3244);
-    user[0x40 / 4] = REG(0x3240) = my_put;
+    u32 v;
+    if ((v = user[0x40 / 4]) != seen_uput) { seen_uput = v; my_put = v; }
+    if ((v = REG(0x3240)) != seen_rput) { seen_rput = v; my_put = v; }
+    if ((v = user[0x44 / 4]) != seen_uget) { seen_uget = v; my_get = v; }
+    if ((v = REG(0x3244)) != seen_rget) { seen_rget = v; my_get = v; }
+    REG(0x3240) = seen_rput = my_put;            /* PFIFO's copy follows the channel's PUT */
     u32 put = my_put, get = my_get, ret = 0;
-    if (put == get) { user[0x44 / 4] = REG(0x3244) = get; return; }
+    if (put == get) return;
     u32 n0 = words;
     for (int budget = 1 << 22; get != put && budget > 0; budget--) {
         u32 cmd = *ram(get);
@@ -173,7 +194,7 @@ static void run_fifo(void) {
     }
     gpu_bytes += (words - n0) * 4;
     my_get = get;
-    user[0x44 / 4] = REG(0x3244) = get;
+    user[0x44 / 4] = REG(0x3244) = seen_uget = seen_rget = get;
 }
 
 static u64 now_ns(void) {
@@ -200,11 +221,12 @@ void *gpu_thread(void *arg) {
         u64 now = now_ns(), ns = now - start;
         {   /* APU: the 48 kHz sample counter (XR_APU_DELAY_MS to start it late, for testing) */
             static long delay = -1;
-            /* off until the audio chip is emulated: games' sound code expects more of it than a clock */
-            if (delay < 0) delay = getenv("XR_APU_DELAY_MS") ? atol(getenv("XR_APU_DELAY_MS")) : 0x7FFFFFFF;
+            if (delay < 0) delay = getenv("XR_APU_DELAY_MS") ? atol(getenv("XR_APU_DELAY_MS")) : 0;
             u64 d = (u64)delay * 1000000ull;
             *(volatile u32 *)(uintptr_t)0xFE820010u = ns > d ? (u32)((ns - d) * 48 / 1000000) : 0;
         }
+        if (ac97) *(volatile u32 *)(ac97 + 0x130) |= 0x100;   /* AC97 global status: primary codec ready */
+        apu_tick();
         REG(0x9400) = (u32)(ns << 5);           /* NV_PTIMER_TIME_0/1 */
         REG(0x9410) = (u32)(ns >> 27);
         line = (line + 7) % 525;

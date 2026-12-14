@@ -104,7 +104,7 @@ static u32 vm_alloc(u32 size) {
 
 /* ------------------------------------------------------------------ handles */
 enum { H_NONE, H_FILE, H_EVENT, H_THREAD, H_SEM, H_MUTANT, H_TIMER, H_LINK, H_OTHER };
-typedef struct { int type; void *host; u32 obj; char link[160]; } Handle;
+typedef struct { int type; void *host; u32 obj; char link[160]; i64 pos; } Handle;
 #define NH 4096
 static Handle ht[NH];
 
@@ -112,7 +112,7 @@ static u32 h_new(int type, void *host, u32 obj) {
     pthread_mutex_lock(&big);
     for (int i = 1; i < NH; i++)
         if (!ht[i].type) {
-            ht[i].type = type; ht[i].host = host; ht[i].obj = obj; ht[i].link[0] = 0;
+            ht[i].type = type; ht[i].host = host; ht[i].obj = obj; ht[i].link[0] = 0; ht[i].pos = 0;
             pthread_mutex_unlock(&big);
             return 0x1000u + (u32)i * 4;
         }
@@ -733,8 +733,8 @@ K(NtCreateFile) { return open_file(a[0], a[2], a[3], a[7], a[8]); }
 /* NtOpenFile(Handle*, Access, ObjectAttributes*, IoStatusBlock*, ShareAccess, OpenOptions) */
 K(NtOpenFile) { return open_file(a[0], a[2], a[3], 1, a[5]); }
 K(IoCreateFile) { return open_file(a[0], a[2], a[3], a[7], a[8]); }
-static i64 file_pos(Handle *h) { i64 p; memcpy(&p, h->link + 150, 8); return p; }
-static void set_pos(Handle *h, i64 p) { memcpy(h->link + 150, &p, 8); }
+static i64 file_pos(Handle *h) { return h->pos; }
+static void set_pos(Handle *h, i64 p) { h->pos = p; }
 /* NtReadFile(Handle, Event, Apc, ApcContext, IoStatusBlock*, Buffer, Length, ByteOffset*) */
 K(NtReadFile) {
     Handle *h = h_get(a[0]);
@@ -742,6 +742,8 @@ K(NtReadFile) {
     i64 off;
     if (a[7]) memcpy(&off, P(a[7]), 8); else off = file_pos(h);
     i64 n = dfile_read(h->host, P(a[5]), a[6], off);
+    { static int tr = -1; if (tr < 0) tr = getenv("XR_TRACE_IO") ? atoi(getenv("XR_TRACE_IO")) : 0;
+      if (tr > 0) { tr--; rt_log("read: handle %u, %u bytes at %lld into %08X -> %lld (event %08X apc %08X)", a[0], a[6], (long long)off, a[5], (long long)n, a[1], a[2]); } }
     if (n < 0) { iosb(a[4], ST_UNSUCCESSFUL, 0); return ST_UNSUCCESSFUL; }
     set_pos(h, off + n);
     if (n == 0 && a[6]) { iosb(a[4], ST_END_OF_FILE, 0); return ST_END_OF_FILE; }

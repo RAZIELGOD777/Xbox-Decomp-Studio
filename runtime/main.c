@@ -139,6 +139,7 @@ static void json_str(FILE *o, const char *s) {
 }
 
 static int mapped_ok[8];
+volatile u8 *ac97;
 volatile u32 *gpu;   /* our view of the GPU registers (0xFD000000) */
 static int region_written(u32 start, u32 size) {
     if (!mapped_ok[start == 0xFD000000u ? 0 : 1]) return 0;
@@ -207,6 +208,11 @@ void finish(const char *status, const char *detail) {
                 for (u32 i = 0; i < 0x80000 / 4 && k < 48; i++)
                     if (ap[i] && i != 0x20010 / 4) { n += snprintf(b + n, sizeof b - n, " %05X=%08X", i * 4, ap[i]); k++; }
                 rt_log("apu regs:%s", b);
+                u32 gps = ap[0x2040 / 4];
+                if (gps && gps < 0x04000000u) {
+                    const u32 *pt = (const u32 *)(uintptr_t)(0x80000000u + gps);
+                    rt_log("apu gp scratch table: %08X %08X %08X %08X %08X %08X", pt[0], pt[1], pt[2], pt[3], pt[4], pt[5]);
+                }
             }
             if (gpu) {
                 volatile u32 *r = gpu;
@@ -274,7 +280,7 @@ static int emulate_io(ucontext_t *uc) {
 static const u32 w1c_regs[] = {0x002100u, 0x400100u, 0x600100u, 0x400108u};   /* interrupt status: write 1 to clear */
 /* pages the game cannot touch without us: PMC (its interrupt summary is worked out when read),
  * PFIFO, PGRAPH and PCRTC (their interrupt bits clear when written with 1) */
-static const u32 trap_pages[] = {0xFD000000u, 0xFD002000u, 0xFD400000u, 0xFD600000u};
+static const u32 trap_pages[] = {0xFD000000u, 0xFD002000u, 0xFD400000u, 0xFD600000u, 0xFEC00000u};
 static __thread u32 trap_page, trap_addr, trap_write, trap_snap[1024];
 /* does this instruction store to memory? (the forms compilers use for device registers) */
 static int is_store(const u8 *p) {
@@ -298,6 +304,7 @@ static int mmio_trapped(u32 a) {
 static void mmio_protect(int on) {
     if (!mapped_ok[0]) return;
     for (unsigned i = 0; i < sizeof trap_pages / 4; i++)
+        if (trap_pages[i] < 0xFE000000u || ac97)
         mprotect((void *)(uintptr_t)trap_pages[i], 0x1000, on ? PROT_NONE : PROT_READ | PROT_WRITE);
 }
 static int mmio_write_begin(ucontext_t *uc, u32 addr) {
@@ -309,16 +316,73 @@ static int mmio_write_begin(ucontext_t *uc, u32 addr) {
         trap_write = at >= xbe.base && at < xbe.base + xbe.image_size && is_store((const u8 *)(uintptr_t)at);
     }
     gpu_update_pmc();
-    memcpy(trap_snap, (const void *)(gpu + (trap_page - 0xFD000000u) / 4), 0x1000);
     mprotect((void *)(uintptr_t)trap_page, 0x1000, PROT_READ | PROT_WRITE);
+    memcpy(trap_snap, (const void *)(uintptr_t)trap_page, 0x1000);
     uc->uc_mcontext.gregs[REG_EFL] |= 0x100;   /* trap after this instruction */
     return 1;
 }
+/* ---- probes (XR_PROBE=addr[,addr…]): a breakpoint at a game address that logs the registers and a
+ * few stack words each time it is reached (up to 8 times each), then lets the game carry on. A tool
+ * for finding out why a game goes wrong. */
+#define NPROBE 16
+static u32 probe_at[NPROBE], probe_hits[NPROBE];
+static u8 probe_byte[NPROBE];
+static int nprobes;
+static __thread int probe_rearm = -1;
+static void probes_arm(void) {
+    const char *e = getenv("XR_PROBE");
+    while (e && *e && nprobes < NPROBE) {
+        char *end;
+        u32 a = (u32)strtoul(e, &end, 16);
+        if (end == e) break;
+        if (a >= xbe.base && a < xbe.base + xbe.image_size) {
+            probe_at[nprobes] = a;
+            probe_byte[nprobes] = *(u8 *)(uintptr_t)a;
+            *(u8 *)(uintptr_t)a = 0xCC;
+            nprobes++;
+        }
+        e = *end ? end + 1 : end;
+    }
+}
+static int probe_hit(ucontext_t *uc) {
+    greg_t *g = uc->uc_mcontext.gregs;
+    if (probe_rearm >= 0) {                 /* the original instruction has run: put the breakpoint back */
+        *(u8 *)(uintptr_t)probe_at[probe_rearm] = 0xCC;
+        probe_rearm = -1;
+        g[REG_EFL] &= ~0x100;
+        return 1;
+    }
+    u32 at = (u32)g[REG_EIP] - 1;
+    for (int i = 0; i < nprobes; i++) {
+        if (probe_at[i] != at) continue;
+        if (probe_hits[i]++ < 8) {
+            u32 *sp = (u32 *)(uintptr_t)g[REG_ESP];
+            rt_log("probe %08X (thread %u): eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X | %08X %08X %08X %08X",
+                   at, cur_thread ? cur_thread->id : 0, (u32)g[REG_EAX], (u32)g[REG_EBX], (u32)g[REG_ECX], (u32)g[REG_EDX],
+                   (u32)g[REG_ESI], (u32)g[REG_EDI], (u32)g[REG_EBP], (u32)g[REG_ESP], sp[0], sp[1], sp[2], sp[3]);
+        }
+        *(u8 *)(uintptr_t)at = probe_byte[i];   /* run the real instruction once, single-stepped */
+        g[REG_EIP] = at;
+        g[REG_EFL] |= 0x100;
+        probe_rearm = i;
+        return 1;
+    }
+    return 0;
+}
+
 static void on_trap(int sig, siginfo_t *si, void *ctx) {
     (void)sig; (void)si;
     ucontext_t *uc = ctx;
+    if (nprobes && !trap_page && probe_hit(uc)) return;
     uc->uc_mcontext.gregs[REG_EFL] &= ~0x100;
     if (!trap_page) return;
+    if (trap_page == 0xFEC00000u) {
+        /* AC97 bus-master channels (0x100 + n*0x10): "reset registers" (control bit 1) finishes at once */
+        for (int c = 0; c < 8; c++) ac97[0x100 + c * 0x10 + 0xB] &= ~0x02;
+        mprotect((void *)(uintptr_t)trap_page, 0x1000, PROT_NONE);
+        trap_page = 0;
+        return;
+    }
     volatile u32 *pg = gpu + (trap_page - 0xFD000000u) / 4;
     for (unsigned i = 0; i < sizeof w1c_regs / 4; i++) {
         if (!trap_write || w1c_regs[i] != trap_addr - 0xFD000000u) continue;
@@ -349,6 +413,24 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
         char b[200]; int n = 0;
         for (int i = 0; i < 12; i++) n += snprintf(b + n, sizeof b - n, " %08X", sp[i]);
         rt_log("crash stack:%s", b);
+        /* likely return addresses: stack words pointing just after a call (e8 rel32, ff /2) */
+        n = 0;
+        u32 lo = xbe.base + 0x1000, hi = xbe.base + xbe.image_size;
+        int k = 0;
+        u32 top = cur_thread && cur_thread->stack_hi ? cur_thread->stack_hi : (u32)(uintptr_t)(sp + 64);
+        for (int i = 0; i < 1024 && k < 14; i++) {
+            u32 *w = sp + i;
+            if ((u32)(uintptr_t)(w + 1) > top) break;
+            u32 r = *w;
+            if (r < lo + 8 || r >= hi) continue;
+            const u8 *c = (const u8 *)(uintptr_t)r;
+            if (c[-5] == 0xE8 || (c[-2] == 0xFF && (c[-1] & 0x38) == 0x10) || (c[-3] == 0xFF && (c[-2] & 0x38) == 0x10)
+                || (c[-6] == 0xFF && (c[-5] & 0x38) == 0x10) || (c[-7] == 0xFF && (c[-6] & 0x38) == 0x10)) {
+                n += snprintf(b + n, sizeof b - n, " %08X", r);
+                k++;
+            }
+        }
+        rt_log("crash calls:%s", b);
     }
     finish("crashed", d);
 }
@@ -446,6 +528,7 @@ void thread_setup_current(KThreadInfo *t, u32 stack_top, u32 stack_size) {
     /* a separate stack for the fault handler, so a stack overflow is reported rather than fatal */
     stack_t ss = {.ss_sp = malloc(65536), .ss_size = 65536};
     sigaltstack(&ss, NULL);
+    t->stack_hi = stack_top;
     t->kpcr = guest_alloc(0x400, 16, 0);
     t->kthread = guest_alloc(0x400, 16, 0);
     memset(t->kpcr, 0, 0x400);
@@ -659,13 +742,13 @@ static void map_hardware(void) {
     };
     for (unsigned i = 0; i < sizeof w / sizeof w[0]; i++) {
         void *m;
-        if (i == 0) {
-            /* the GPU's registers: the game's view (some pages trapped) and our own untrapped view */
-            int fd = memfd_create("xbox-gpu", 0);
-            if (fd < 0 || ftruncate(fd, w[i].n)) { rt_log("could not make the GPU registers"); continue; }
+        if (i == 0 || i == 2) {
+            /* the GPU's and AC97's registers: the game's view (some pages trapped) and our own untrapped view */
+            int fd = memfd_create(w[i].what, 0);
+            if (fd < 0 || ftruncate(fd, w[i].n)) { rt_log("could not make the %s", w[i].what); continue; }
             m = mmap((void *)(uintptr_t)w[i].a, w[i].n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
             void *al = mmap(NULL, w[i].n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (al != MAP_FAILED) gpu = (volatile u32 *)al;
+            if (al != MAP_FAILED) { if (i == 0) gpu = (volatile u32 *)al; else ac97 = (volatile u8 *)al; }
         } else
             m = mmap((void *)(uintptr_t)w[i].a, w[i].n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (m == MAP_FAILED || m != (void *)(uintptr_t)w[i].a) rt_log("could not map the %s window at 0x%08X", w[i].what, w[i].a);
@@ -766,6 +849,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTRAP, &st, NULL);
 
     load_xbe(xbe_path);
+    probes_arm();
     map_hardware();
     kernel_init();
     if (*game_path && !disc_open(game_path)) rt_log("could not open the game's disc %s", game_path);

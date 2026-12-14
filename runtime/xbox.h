@@ -53,6 +53,7 @@ typedef struct KThreadInfo {
     u32 id;
     int ldt_entry;
     int live_slot;     /* in the sampler's list */
+    u32 stack_hi;      /* top of its stack, for crash call traces */
 } KThreadInfo;
 void thread_setup_current(KThreadInfo *t, u32 stack_top, u32 stack_size);
 u32 thread_start(u32 system_routine, u32 start_routine, u32 start_context, u32 *thread_id, int suspended);  /* → KTHREAD */
@@ -66,6 +67,7 @@ extern volatile u32 gpu_bytes;
 void *gpu_thread(void *arg);
 void gpu_update_pmc(void);
 void gpu_summary(void);
+extern volatile u8 *ac97;          /* our untrapped view of the AC97 registers */
 u32 gpu_stat(int which);           /* 0 frames, 1 vblanks, 2 clears */
 void gpu_display_mode(u32 fb, u32 pitch, u32 format);
 void gpu_save_frame(void);

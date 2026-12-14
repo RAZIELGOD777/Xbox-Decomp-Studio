@@ -83,7 +83,8 @@ extern volatile u32 *apu;          /* our untrapped view of its registers */
 void apu_write(u32 off, u32 old);
 void apu_tick(void);
 void apu_summary(void);
-void apu_interrupts(KThreadInfo *t, u64 ns);
+void *apu_thread(void *arg);
+void kernel_memory_summary(void);
 u32 gpu_stat(int which);           /* 0 frames, 1 vblanks, 2 clears */
 void gpu_display_mode(u32 fb, u32 pitch, u32 format);
 void gpu_save_frame(void);

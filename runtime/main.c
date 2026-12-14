@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -145,7 +146,8 @@ volatile u8 *ac97;
 volatile u32 *gpu;   /* our view of the GPU registers (0xFD000000) */
 static int region_written(u32 start, u32 size) {
     if (!mapped_ok[start == 0xFD000000u ? 0 : 1]) return 0;
-    const u32 *p = start == 0xFD000000u ? (const u32 *)gpu : (const u32 *)(uintptr_t)start;
+    const u32 *p = start == 0xFD000000u ? (const u32 *)gpu : (const u32 *)apu;   /* untrapped views */
+    if (!p) return 0;
     int n = 0;
     for (u32 i = 0; i < size / 4; i += 16) if (p[i]) n++;
     return n;
@@ -203,8 +205,23 @@ void finish(const char *status, const char *detail) {
                     gpu_stat(0), gpu_stat(1), gpu_stat(2));
             rt_log("last sample: eip %08X eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X",
                    last_regs[0], last_regs[1], last_regs[2], last_regs[3], last_regs[4], last_regs[5], last_regs[6], last_regs[7], last_regs[8]);
+            {   /* XR_PEEK=addr[:off],…: game memory at the end (addr:off reads *(addr)+off) */
+                const char *e = getenv("XR_PEEK");
+                while (e && *e) {
+                    char *end;
+                    u32 a = (u32)strtoul(e, &end, 16), off = 0, deref = 0;
+                    if (end == e) break;
+                    if (*end == ':') { deref = 1; off = (u32)strtoul(end + 1, &end, 16); }
+                    u32 at = a;
+                    if (deref) at = (a >= 0x10000 ? *(u32 *)(uintptr_t)a : 0) + off;
+                    if (at >= 0x10000) rt_log("peek %08X%s: %08X %08X %08X %08X", at, deref ? " (through pointer)" : "",
+                                              ((u32 *)(uintptr_t)at)[0], ((u32 *)(uintptr_t)at)[1], ((u32 *)(uintptr_t)at)[2], ((u32 *)(uintptr_t)at)[3]);
+                    e = *end ? end + 1 : end;
+                }
+            }
             gpu_summary();
             apu_summary();
+            kernel_memory_summary();
             for (int i = 0; i < n_threads && i < 64; i++) {
                 KThreadInfo *t = all_threads[i];
                 if (!t || t->live_slot < 0) continue;     /* gone */
@@ -227,9 +244,9 @@ void finish(const char *status, const char *detail) {
                 }
                 else rt_log("thread %u: in game code, last seen at %08X", t->id, t->last_eip);
             }
-            if (mapped_ok[1]) {   /* the audio processor's registers the game set */
+            if (mapped_ok[1] && apu) {   /* the audio processor's registers the game set */
                 char b[1200]; int n = 0, k = 0;
-                volatile u32 *ap = (volatile u32 *)(uintptr_t)0xFE800000u;
+                volatile u32 *ap = apu;
                 for (u32 i = 0; i < 0x80000 / 4 && k < 48; i++)
                     if (ap[i] && i != 0x20010 / 4) { n += snprintf(b + n, sizeof b - n, " %05X=%08X", i * 4, ap[i]); k++; }
                 rt_log("apu regs:%s", b);
@@ -259,6 +276,7 @@ static u32 port_in(u16 port, int size) {
     (void)size;
     port_reads++;
     if (port >= 0xC000 && port <= 0xC00F) return port == 0xC000 ? 0x10 : 0;   /* SMBus: "done" */
+    if (port == 0x80C0) return (gpu_stat(1) & 1) << 5;   /* GPIO: bit 5 is the TV encoder's odd/even field */
     return 0;
 }
 static int emulate_io(ucontext_t *uc) {
@@ -389,6 +407,21 @@ static int probe_hit(ucontext_t *uc) {
         u32 hit = probe_hits[i]++;
         if (hit >= (u32)skip && hit < (u32)skip + 8) {
             u32 *sp = (u32 *)(uintptr_t)g[REG_ESP];
+            if (getenv("XR_PROBE_STR")) {   /* the text each register points to, read safely */
+                static const int regs[] = {REG_EAX, REG_EBX, REG_ECX, REG_EDX, REG_ESI, REG_EDI};
+                static const char *nm[] = {"eax", "ebx", "ecx", "edx", "esi", "edi"};
+                for (int r = 0; r < 6; r++) {
+                    char buf[33] = {0}, out[140];
+                    struct iovec lo = {buf, 32}, re = {(void *)(uintptr_t)(u32)g[regs[r]], 32};
+                    if ((u32)g[regs[r]] < 0x10000 || process_vm_readv(getpid(), &lo, 1, &re, 1, 0) != 32) continue;
+                    int n = 0;
+                    for (int k = 0; k < 32; k++) {
+                        unsigned char c = (unsigned char)buf[k];
+                        n += (c >= 32 && c < 127) ? snprintf(out + n, sizeof out - n, "%c", c) : snprintf(out + n, sizeof out - n, "\\x%02x", c);
+                    }
+                    rt_log("probe %08X   %s -> \"%s\"", at, nm[r], out);
+                }
+            }
             rt_log("probe %08X hit %u (thread %u): eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X | %08X %08X %08X %08X",
                    at, hit, cur_thread ? cur_thread->id : 0, (u32)g[REG_EAX], (u32)g[REG_EBX], (u32)g[REG_ECX], (u32)g[REG_EDX],
                    (u32)g[REG_ESI], (u32)g[REG_EDI], (u32)g[REG_EBP], (u32)g[REG_ESP], sp[0], sp[1], sp[2], sp[3]);
@@ -909,6 +942,7 @@ int main(int argc, char **argv) {
     pthread_t w;
     pthread_create(&w, NULL, watchdog, NULL);
     if (gpu) pthread_create(&w, NULL, gpu_thread, NULL);
+    if (apu) { pthread_t at; pthread_create(&at, NULL, apu_thread, NULL); }
     mmio_protect(1);
     pthread_attr_t a;
     pthread_attr_init(&a);

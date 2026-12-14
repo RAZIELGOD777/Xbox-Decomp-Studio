@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 volatile u32 gpu_bytes;
-static volatile u32 flips, semas, vblanks, words, odd_cmds;
+static volatile u32 flips, semas, vblanks, words, odd_cmds, overlay_frames;
 static u32 counts[8][2048];
 static u32 subch_obj[8];
 static u32 sema_off, ch_sema_off, ch_sema_ctx;
@@ -231,7 +231,9 @@ static u64 now_ns(void) {
 }
 
 /* the game's GPU interrupt handler, at device IRQL, holding the CPU */
+static u32 isr_calls;
 static void gpu_isr(KThreadInfo *t) {
+    isr_calls++;
     u8 old = *(u8 *)(t->kpcr + 0x24);
     *(u8 *)(t->kpcr + 0x24) = 0x1B;
     cpu_take();
@@ -263,8 +265,7 @@ void *gpu_thread(void *arg) {
             if (apu) apu[0x20010 / 4] = ns > d ? (u32)((ns - d) * 48 / 1000000) : 0;
         }
         if (ac97) *(volatile u32 *)(ac97 + 0x130) |= 0x100;   /* AC97 global status: primary codec ready */
-        apu_tick();
-        apu_interrupts(t, ns);
+
         REG(0x9400) = (u32)(ns << 5);           /* NV_PTIMER_TIME_0/1 */
         REG(0x9410) = (u32)(ns >> 27);
         line = (line + 7) % 525;
@@ -275,6 +276,9 @@ void *gpu_thread(void *arg) {
             vblanks++;
             if (vblanks % 60 == 0) gpu_save_frame();   /* once a second: the latest picture */
             REG(0x600100) |= 1;
+            /* the video overlay (movies) takes its queued buffers at vertical blank: NV_PVIDEO_BUFFER
+             * clears and NV_PVIDEO_INTR says which were taken */
+            if (REG(0x8700)) { overlay_frames++; REG(0x8100) |= (REG(0x8700) & 1) | ((REG(0x8700) & 0x10) ? 0x10 : 0); REG(0x8700) = 0; }
             gpu_update_pmc();
             if (REG(0x100) & 0x01000000) { gpu_isr(t); last_isr = now; }
         }
@@ -332,7 +336,7 @@ u32 gpu_stat(int which) { return which == 0 ? flips : which == 1 ? vblanks : cle
 void gpu_summary(void) {
     gpu_save_frame();
     rt_log("gpu: %u command words, %u semaphores, %u flips, %u vblanks, %u odd commands", words, semas, flips, vblanks, odd_cmds);
-    rt_log("gpu: %u reports written", reports);
+    rt_log("gpu: %u reports written, interrupt handler called %u times, %u overlay (movie) frames", reports, isr_calls, overlay_frames);
     rt_log("gpu: %u clears; display at %08X (format %u, pitch %u); last frame %08X %ux%u pitch %u", clears,
            REG(0x600800) ? REG(0x600800) : disp_fb, disp_format, disp_pitch, done_fb, done_w, done_h, done_pitch);
     if (nsema_seen) {

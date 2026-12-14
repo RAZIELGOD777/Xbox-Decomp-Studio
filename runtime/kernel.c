@@ -67,6 +67,11 @@ static u8 ppage[PPAGES];
 static void phys_init(void) {
     for (u32 i = 0; i < 0x60; i++) ppage[i] = 1;
     for (u32 i = PPAGES - 5; i < PPAGES; i++) ppage[i] = 1;
+    /* the game's own image lives in the console's memory too (here it sits at its own address
+     * instead). XR_IMAGE_PAGES=1 takes its pages from the top, as a stricter model of the console's
+     * memory; off by default, as it leaves some games (Black) less than they get on the console */
+    u32 img = getenv("XR_IMAGE_PAGES") ? (xbe.image_size + 0xFFF) >> 12 : 0;
+    for (u32 i = PPAGES - 5 - img; i < PPAGES - 5; i++) ppage[i] = 1;
 }
 static int phys_free_run(u32 p, u32 np) {
     for (u32 i = 0; i < np; i++) if (ppage[p + i]) return 0;
@@ -112,6 +117,98 @@ static u32 contig_alloc(u32 size, u32 lo, u32 hi, u32 align) {
     return r;
 }
 
+/* ---- virtual memory backed by physical pages, as on the console: committed pages of the game's
+ * virtual memory and of the kernel pool are pages of the one 64 MB memory (the memfd behind
+ * 0x80000000 and 0xF0000000), so MmGetPhysicalAddress gives the GPU and the APU real addresses.
+ * vpt[] holds physical page + 1 for each virtual page from 0x08000000 up. Called with `big` held. */
+static int ram_fd = -1;
+#define VPT_BASE 0x08000000u
+#define VPT_END  0x80000000u
+static u16 vpt[(VPT_END - VPT_BASE) >> 12];
+static u32 backed_pages, backing_failed;
+/* Memory that could not be placed at its physical address still works where a game treats its
+ * virtual address as physical: the same pages also appear at 0x80000000+va and 0xF0000000+va (free
+ * address space here, below the device registers at 0xFD000000) */
+#define ALIAS_END 0x0D000000u
+static int back_run(u32 va, u32 np, u32 pp) {
+    void *m = mmap(P(va), np << 12, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED | MAP_FIXED, ram_fd, (off_t)pp << 12);
+    if (m == MAP_FAILED) return 0;
+    if (va + (np << 12) <= ALIAS_END) {
+        mmap(P(0x80000000u + va), np << 12, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, ram_fd, (off_t)pp << 12);
+        mmap(P(0xF0000000u + va), np << 12, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, ram_fd, (off_t)pp << 12);
+    }
+    memset(P(va), 0, np << 12);
+    for (u32 i = 0; i < np; i++) vpt[((va - VPT_BASE) >> 12) + i] = (u16)(pp + i + 1);
+    backed_pages += np;
+    return 1;
+}
+static int back(u32 va, u32 size) {
+    if (ram_fd < 0 || va < VPT_BASE || va + size > VPT_END || !size) return 1;
+    u32 first = va >> 12, last = (va + size + 0xFFF) >> 12;
+    for (u32 p = first; p < last; ) {
+        if (vpt[p - (VPT_BASE >> 12)]) { p++; continue; }
+        u32 n = 0;                      /* the run of pages not backed yet */
+        while (p + n < last && !vpt[p + n - (VPT_BASE >> 12)]) n++;
+        u32 r = phys_alloc(n << 12, 0, 0xFFFFFFFFu, 0x1000);
+        if (r) { back_run(p << 12, n, (r - CONTIG_BASE) >> 12); p += n; continue; }
+        for (; n; n--, p++) {           /* no run that long: page by page */
+            u32 q = phys_alloc(0x1000, 0, 0xFFFFFFFFu, 0x1000);
+            if (!q) {   /* physical memory is full */
+                if (backing_failed++ < 4) rt_log("out of physical memory backing %08X", p << 12);
+                return 0;
+            }
+            back_run(p << 12, 1, (q - CONTIG_BASE) >> 12);
+        }
+    }
+    return 1;
+}
+static void unback(u32 va, u32 size, int release) {
+    if (ram_fd < 0 || va < VPT_BASE || va + size > VPT_END) return;
+    for (u32 p = va >> 12; p < (va + size + 0xFFF) >> 12; p++) {
+        u16 *e = &vpt[p - (VPT_BASE >> 12)];
+        if (!*e) continue;
+        ppage[*e - 1] = 0;
+        *e = 0;
+        backed_pages--;
+    }
+    if (va + size <= ALIAS_END) {
+        munmap(P(0x80000000u + va), (size + 0xFFF) & ~0xFFFu);
+        munmap(P(0xF0000000u + va), (size + 0xFFF) & ~0xFFFu);
+    }
+    if (release) munmap(P(va), (size + 0xFFF) & ~0xFFFu);
+    else mmap(P(va), (size + 0xFFF) & ~0xFFFu, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+}
+static u32 virt_to_phys(u32 va) {
+    if (va >= CONTIG_BASE && va < CONTIG_END) return va - CONTIG_BASE;
+    if (va >= 0xF0000000u && va < 0xF0000000u + (CONTIG_END - CONTIG_BASE)) return va - 0xF0000000u;
+    if (va >= VPT_BASE && va < VPT_END && vpt[(va - VPT_BASE) >> 12]) return ((u32)(vpt[(va - VPT_BASE) >> 12] - 1) << 12) | (va & 0xFFF);
+    return va;
+}
+/* Committed allocations are placed where their virtual address equals their physical address when
+ * that is free (top-down physical pages, below 64 MB, clear of the XBE image): games treat such
+ * memory as physical (Black registers heap memory as a texture), and so it is: P(a) == the GPU's a,
+ * and 0x80000000+a / 0xF0000000+a are the same bytes. */
+static u32 identity_alloc(u32 size) {
+    size = (size + 0xFFF) & ~0xFFFu;
+    u32 r = phys_alloc(size, 0, 0xFFFFFFFFu, 0x10000);
+    if (!r) return 0;
+    u32 pa = r - CONTIG_BASE;
+    if (pa < xbe.base + xbe.image_size + 0x10000 ||
+        mmap(P(pa), size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED | MAP_FIXED_NOREPLACE, ram_fd, pa) != P(pa)) {
+        memset(ppage + (pa >> 12), 0, size >> 12);
+        return 0;
+    }
+    memset(P(pa), 0, size);
+    return pa;
+}
+/* the game's virtual allocations, for NtFreeVirtualMemory (size 0 = the whole allocation) */
+static struct { u32 base, size; } vregions[8192];
+static int nvregions;
+static void vregion_add(u32 base, u32 size) {
+    for (int i = 0; i < nvregions; i++) if (vregions[i].base == base) { if (size > vregions[i].size) vregions[i].size = size; return; }
+    if (nvregions < 8192) { vregions[nvregions].base = base; vregions[nvregions].size = size; nvregions++; }
+}
+
 static u32 map_at(u32 want, u32 size) {
     void *m = mmap(P(want), size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (m == MAP_FAILED) return 0;
@@ -129,8 +226,9 @@ void *guest_alloc(u32 size, u32 align, int contiguous) {
     } else {
         u32 a = (small_next + align - 1) & ~(align - 1);
         if (a + size > small_end) {
-            u32 chunk = ((size + align + 0xFFFFF) & ~0xFFFFFu);
+            u32 chunk = ((size + align + 0xFFFF) & ~0xFFFFu);   /* the pool grows 64 KB at a time */
             if (!map_at(small_end, chunk)) { pthread_mutex_unlock(&big); return NULL; }
+            back(small_end, chunk);     /* pool memory: ordinary memory if physical memory is full */
             if (small_next == small_end) a = (small_end + align - 1) & ~(align - 1);
             small_end += chunk;
         }
@@ -413,10 +511,22 @@ K(KfLowerIrql) { *(u8 *)(cur_thread->kpcr + 0x24) = (u8)a[0]; return 0; }
 K(KeGetCurrentThread) { UNUSED; return A(cur_thread->kthread); }
 
 /* --- memory */
-K(ExAllocatePool) { return A(guest_alloc(a[0], 16, 0)); }
-K(ExAllocatePoolWithTag) { return A(guest_alloc(a[0], 16, 0)); }
+/* pool blocks carry a 16-byte header with their size: drivers ask for it (ExQueryPoolBlockSize) and
+ * then use the whole block */
+static u32 pool_alloc(u32 size) {
+    u8 *p = guest_alloc(size + 16, 16, 0);
+    if (!p) return 0;
+    *(u32 *)p = size;
+    *(u32 *)(p + 4) = 0x6C6F6F50;           /* "Pool" */
+    return A(p) + 16;
+}
+K(ExAllocatePool) { return pool_alloc(a[0]); }
+K(ExAllocatePoolWithTag) { return pool_alloc(a[0]); }
 K(ExFreePool) { UNUSED; return 0; }
-K(ExQueryPoolBlockSize) { UNUSED; return 0x1000; }
+K(ExQueryPoolBlockSize) {
+    if (a[0] >= 0x70000010u && a[0] < small_end && U32(a[0] - 12) == 0x6C6F6F50) return U32(a[0] - 16);
+    return 0x10;
+}
 K(MmAllocateContiguousMemory) { return contig_alloc(a[0], 0, 0xFFFFFFFFu, 0x1000); }
 /* MmAllocateContiguousMemoryEx(Size, LowestAcceptable, HighestAcceptable, Alignment, Protect) */
 K(MmAllocateContiguousMemoryEx) {
@@ -424,7 +534,7 @@ K(MmAllocateContiguousMemoryEx) {
     static int n = -1;
     if (n < 0) n = getenv("XR_TRACE_MEM") ? 200 : 0;
     if ((n > 0 && n--) || !r)
-        rt_log("contiguous: %u bytes, between %08X and %08X, align %X -> %08X", a[0], a[1], a[2], a[3], r);
+        rt_log("contiguous: %u bytes, between %08X and %08X, align %X -> %08X (from %08X)", a[0], a[1], a[2], a[3], r, cur_thread ? cur_thread->call_from : 0);
     return r;
 }
 K(MmFreeContiguousMemory) { pthread_mutex_lock(&big); phys_free(a[0]); pthread_mutex_unlock(&big); return 0; }
@@ -432,9 +542,12 @@ K(MmPersistContiguousMemory) { UNUSED; return 0; }
 K(MmAllocateSystemMemory) { return A(guest_alloc(a[0], 0x1000, 0)); }
 K(MmFreeSystemMemory) { UNUSED; return a[1]; }
 K(MmGetPhysicalAddress) {
-    u32 r = a[0] >= CONTIG_BASE && a[0] < CONTIG_END ? a[0] - CONTIG_BASE : a[0];
+    pthread_mutex_lock(&big);
+    u32 r = virt_to_phys(a[0]);
+    pthread_mutex_unlock(&big);
     static int n = -1;
     if (n < 0) n = getenv("XR_TRACE_MEM") ? 400 : 0;
+    if (getenv("XR_TRACE_PHYS")) rt_log("MmGetPhysicalAddress(%08X) = %08X from %08X", a[0], r, cur_thread ? cur_thread->call_from : 0);
     if (n > 0 && (r >= 0x04000000u)) { n--; rt_log("physical address of %08X? (not physical memory) from %08X", a[0], cur_thread ? cur_thread->call_from : 0); }
     return r;
 }
@@ -458,8 +571,8 @@ K(MmQueryStatistics) {
     if (!s) return ST_INVALID_PARAM;
     U32(s + 4) = 16384;                      /* 64 MB of 4 KB pages */
     U32(s + 8) = 8192;                       /* available */
-    U32(s + 12) = (vm_next - 0x08000000u);
-    U32(s + 16) = (vm_next - 0x08000000u);
+    U32(s + 12) = backed_pages;
+    U32(s + 16) = backed_pages;
     return ST_OK;
 }
 K(MmDbgAllocateMemory) { return A(guest_alloc(a[0], 16, 0)); }
@@ -478,17 +591,84 @@ K(NtAllocateVirtualMemory) {
         u32 sz = end - base;
         /* map what is not there yet (whole 64 KB blocks); a commit of a reservation finds it mapped */
         for (u32 b = base & ~0xFFFFu; b < end; b += 0x10000) map_at(b, 0x10000);
+        static int tv = -1;
+        if (tv < 0) tv = getenv("XR_TRACE_MEM") ? 100 : 0;
+        if (tv > 0 && tv--) rt_log("virtual: %08X + %X, type %X", base, sz, a[3]);
+        pthread_mutex_lock(&big);
+        if (a[3] & 0x2000) vregion_add(base, sz);
+        if ((a[3] & 0x1000) && !back(base, sz)) {       /* MEM_COMMIT: pages of real memory, or none left */
+            unback(base, sz, 0);
+            pthread_mutex_unlock(&big);
+            return ST_NO_MEMORY;
+        }
+        pthread_mutex_unlock(&big);
         U32(a[0]) = base;
         U32(a[2]) = sz;
         return ST_OK;
     }
-    u32 r = vm_alloc(size);
+    u32 r = 0;
+    if ((a[3] & 0x1000) && ram_fd >= 0) {        /* more than is free: fail at once (games probe sizes) */
+        pthread_mutex_lock(&big);
+        u32 used = 0;
+        for (u32 i = 0; i < PPAGES; i++) used += ppage[i];
+        pthread_mutex_unlock(&big);
+        if (((size + 0xFFF) >> 12) > PPAGES - used) return ST_NO_MEMORY;
+    }
+    if ((a[3] & 0x1000) && ram_fd >= 0 && !getenv("XR_NO_IDENTITY")) {
+        pthread_mutex_lock(&big);
+        r = identity_alloc(size);
+        if (r) vregion_add(r, (size + 0xFFF) & ~0xFFFu);
+        pthread_mutex_unlock(&big);
+        if (r) {
+            if (getenv("XR_TRACE_MEM")) { rt_log("virtual: new %08X + %X (physical), type %X", r, size, a[3]); kernel_memory_summary(); }
+            U32(a[0]) = r;
+            U32(a[2]) = (size + 0xFFF) & ~0xFFFu;
+            return ST_OK;
+        }
+    }
+    r = vm_alloc(size);
     if (!r) return ST_NO_MEMORY;
+    size = (size + 0xFFF) & ~0xFFFu;
+    if (getenv("XR_TRACE_MEM")) { rt_log("virtual: new %08X + %X, type %X, protect %X (from %08X)", r, size, a[3], a[4], cur_thread ? cur_thread->call_from : 0); kernel_memory_summary(); }
+    pthread_mutex_lock(&big);
+    vregion_add(r, size);
+    if ((a[3] & 0x1000) && !back(r, size)) {
+        unback(r, size, 1);
+        if (vm_next == r + ((size + 0xFFFF) & ~0xFFFFu)) vm_next = r;   /* the address space back too */
+        for (int i = 0; i < nvregions; i++) if (vregions[i].base == r) { vregions[i] = vregions[--nvregions]; break; }
+        pthread_mutex_unlock(&big);
+        if (getenv("XR_TRACE_MEM")) rt_log("virtual: %X bytes: out of memory", size);
+        return ST_NO_MEMORY;
+    }
+    pthread_mutex_unlock(&big);
     U32(a[0]) = r;
-    U32(a[2]) = (size + 0xFFF) & ~0xFFFu;
+    U32(a[2]) = size;
     return ST_OK;
 }
-K(NtFreeVirtualMemory) { UNUSED; return ST_OK; }
+/* NtFreeVirtualMemory(BaseAddress*, RegionSize*, FreeType): MEM_DECOMMIT (0x4000) gives the pages
+ * back; MEM_RELEASE (0x8000) gives back the whole allocation */
+K(NtFreeVirtualMemory) {
+    u32 base = U32(a[0]) & ~0xFFFu, size = a[1] ? U32(a[1]) : 0;
+    pthread_mutex_lock(&big);
+    if (a[2] & 0x8000) {
+        for (int i = 0; i < nvregions; i++)
+            if (vregions[i].base == base) { if (!size) size = vregions[i].size; vregions[i] = vregions[--nvregions]; break; }
+        if (size && base < VPT_BASE && base >= 0x10000) {         /* physical (identity) memory */
+            memset(ppage + (base >> 12), 0, (size + 0xFFF) >> 12);
+            munmap(P(base), (size + 0xFFF) & ~0xFFFu);
+        } else if (size) unback(base, size, 1);
+    } else if (size && base >= VPT_BASE) unback(base, size, 0);
+    pthread_mutex_unlock(&big);
+    if (a[1]) U32(a[1]) = size;
+    return ST_OK;
+}
+void kernel_memory_summary(void) {
+    u32 used = 0, contig = 0;
+    for (u32 i = 0; i < PPAGES; i++) used += ppage[i];
+    for (int i = 0; i < ncsizes; i++) contig += (csizes[i].size + 0xFFF) >> 12;
+    rt_log("memory: %u of %u physical pages in use: %u contiguous (%u blocks), %u back virtual memory and pool (pool %u KB)",
+           used, PPAGES, contig, ncsizes, backed_pages, (small_end - 0x70000000u) >> 10);
+}
 /* NtQueryVirtualMemory(BaseAddress, MEMORY_BASIC_INFORMATION*) */
 K(NtQueryVirtualMemory) {
     u32 m = a[1], base = a[0] & ~0xFFFu;
@@ -684,8 +864,17 @@ K(PsCreateSystemThread) {
     return k_PsCreateSystemThreadEx(b);
 }
 K(PsTerminateSystemThread) { UNUSED; rt_log("thread %u ended", cur_thread ? cur_thread->id : 0); if (cur_thread) { thread_leaving(); kernel_thread_exited(cur_thread->kthread); } cpu_give(); pthread_exit(NULL); return 0; }
-K(KeSetBasePriorityThread) { UNUSED; return 0; }
-K(KeSetPriorityThread) { UNUSED; return 8; }
+/* Priorities are not scheduled, but one consequence matters: raising another thread above the caller
+ * lets it run at once (games hand a new thread data they free right after raising it). So the caller
+ * yields the CPU to it. */
+static void priority_raised(u32 kthread) {
+    if (!cur_thread || kthread == cur_thread->kthread) return;
+    cpu_give();
+    usleep(300);                        /* a just-created thread gets to the CPU queue first */
+    cpu_take();
+}
+K(KeSetBasePriorityThread) { if ((i32)a[1] > 0) priority_raised(a[0]); return 0; }
+K(KeSetPriorityThread) { if (a[1] > 8) priority_raised(a[0]); return 8; }
 K(KeQueryBasePriorityThread) { UNUSED; return 0; }
 K(KeSetDisableBoostThread) { UNUSED; return 0; }
 K(KeAlertThread) { UNUSED; return 0; }
@@ -814,6 +1003,10 @@ K(KeConnectInterrupt) {
     return 1;
 }
 void kernel_interrupt(u32 vector) {
+    static int dbg = 0;
+    if (getenv("XR_DEBUG_IRQ") && dbg++ < 5)
+        for (int i = 0; i < ninterrupts; i++) rt_log("irq %02X: object %08X routine %08X vector %08X", vector, interrupts[i],
+                                                     interrupts[i] ? U32(interrupts[i]) : 0, interrupts[i] ? U32(interrupts[i] + 8) : 0);
     for (int i = 0; i < ninterrupts; i++) {
         u32 k = interrupts[i];
         if (k && U32(k + 8) == vector) ((u8(STDCALL *)(u32, u32))P(U32(k)))(k, U32(k + 4));
@@ -1398,6 +1591,7 @@ void kernel_init(void) {
     /* physical memory: 64 MB seen at 0x80000000 (cached) and again at 0xF0000000 (the write-combined view
      * the graphics driver uses), one memory behind both */
     int fd = memfd_create("xbox-ram", 0);
+    ram_fd = fd;
     if (fd < 0 || ftruncate(fd, CONTIG_END - CONTIG_BASE)) rt_log("could not make the console's memory");
     void *m1 = mmap(P(CONTIG_BASE), CONTIG_END - CONTIG_BASE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
     void *m2 = mmap(P(0xF0000000u), CONTIG_END - CONTIG_BASE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);

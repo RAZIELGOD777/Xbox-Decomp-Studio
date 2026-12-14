@@ -5,6 +5,7 @@ mod kernel;
 mod play;
 mod project;
 mod rust;
+mod sources;
 mod symbols;
 mod syntax;
 mod ui;
@@ -42,6 +43,21 @@ fn main() -> eframe::Result<()> {
         match symbols::fetch(t, e) {
             Ok(n) => { println!("{} names for {} from {}", n, game.info.title, symbols::source(t).unwrap_or_default()); std::process::exit(0) }
             Err(err) => { eprintln!("{}: {err}", game.info.title); std::process::exit(1) }
+        }
+    }
+    // --sources <project>: which source file each function came from (asserts' file names)
+    if let Some((_, d)) = arg_after(&args, "--sources") {
+        let p = project::Project::load(&d);
+        match sources::compute(&d, &p.functions, &p.sections()) {
+            Ok(s) => {
+                let direct = s.values().filter(|v| v.1).count();
+                let mut files: Vec<&String> = s.values().map(|v| &v.0).collect();
+                files.sort(); files.dedup();
+                println!("{} of {} functions placed in {} source files ({} name their file, {} lie between two that do)",
+                         s.len(), p.functions.len(), files.len(), direct, s.len() - direct);
+                std::process::exit(0)
+            }
+            Err(e) => { eprintln!("{e}"); std::process::exit(1) }
         }
     }
     // --to-pe <game> <out.exe>: the PE file Ghidra gets

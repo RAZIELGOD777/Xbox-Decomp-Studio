@@ -113,9 +113,21 @@ pub struct Project {
     pub functions: Vec<Function>,
     /// names from a community map of this executable (see symbols.rs), by address
     pub names: Vec<(u32, String)>,
+    /// source file of each function, where asserts give it away (sources.rs; empty until worked out)
+    pub sources: crate::sources::Sources,
 }
 
 impl Project {
+    /// whether the source files have been worked out for this project (sources.rs)
+    pub fn sources_known(&self) -> bool { self.dir.join("export").join("source_files.json").is_file() }
+    pub fn source_of(&self, f: &Function) -> Option<&(String, bool)> {
+        self.sources.get(&u32::from_str_radix(f.address.trim_start_matches("0x"), 16).ok()?)
+    }
+    /// the executable's sections, from the game the project was made from
+    pub fn sections(&self) -> Vec<(u32, u32)> {
+        Game::load(Path::new(&self.manifest.source)).map(|g| g.info.sections.iter().map(|s| (s.va, s.va + s.vsize)).collect())
+            .unwrap_or_default()
+    }
     pub fn exported(dir: &Path) -> bool { dir.join("export").join("functions.json").is_file() }
     pub fn load(dir: &Path) -> Project {
         let manifest: Manifest = fs::read_to_string(dir.join("project.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -132,7 +144,8 @@ impl Project {
                 if let Ok(i) = names.binary_search_by_key(&a, |n| n.0) { f.name = format!("thunk_{}", names[i].1); }
             }
         }
-        Project { dir: dir.to_path_buf(), manifest, functions, names }
+        let sources = crate::sources::load(dir).unwrap_or_default();
+        Project { dir: dir.to_path_buf(), manifest, functions, names, sources }
     }
     pub fn c_of(&self, f: &Function) -> String {
         if f.c_file.is_empty() { return format!("/* {} at {} was not decompiled */", f.name, f.address); }

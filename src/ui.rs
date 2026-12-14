@@ -193,6 +193,8 @@ pub struct App {
     play_keys: Arc<std::sync::Mutex<crate::play::Pad>>,
     /// fetching a community map of names: for which title, and the result
     names_rx: Option<(u32, std::sync::mpsc::Receiver<Result<usize, String>>)>,
+    /// working out the open project's source files
+    sources_rx: Option<(PathBuf, std::sync::mpsc::Receiver<Result<crate::sources::Sources, String>>)>,
     play_secs: u32,
     play_cancel: Arc<AtomicBool>,
 }
@@ -210,7 +212,7 @@ impl App {
             strsym: None, str_filter: String::new(), str_symbols: false,
             hex: None, hex_section: None, hex_goto: String::new(), hex_scroll: None,
             notes: Default::default(), note_draft: String::new(), note_for: None, toast: None, lang: Lang::C,
-            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), names_rx: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
+            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), names_rx: None, sources_rx: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
         };
         a.scan();
         a
@@ -382,6 +384,16 @@ impl App {
 
     fn open_project(&mut self, dir: &Path) {
         let p = Project::load(dir);
+        if !p.sources_known() && Project::exported(dir) {
+            let (tx, rx) = channel();
+            self.sources_rx = Some((dir.to_path_buf(), rx));
+            let (d, fs, src) = (dir.to_path_buf(), p.functions.clone(), p.manifest.source.clone());
+            std::thread::spawn(move || {
+                let sections = crate::project::Game::load(Path::new(&src))
+                    .map(|g| g.info.sections.iter().map(|s| (s.va, s.va + s.vsize)).collect::<Vec<_>>()).unwrap_or_default();
+                let _ = tx.send(crate::sources::compute(&d, &fs, &sections));
+            });
+        }
         self.notes = p.notes();
         self.project = Some(p);
         self.note_for = None;
@@ -776,18 +788,26 @@ impl App {
 
     // ---- code browser -----------------------------------------------------------------------------------
     fn code_page(&mut self, ui: &mut egui::Ui) {
+        if let Some((d, rx)) = &self.sources_rx {
+            if let Ok(r) = rx.try_recv() {
+                let d = d.clone();
+                self.sources_rx = None;
+                if let (Ok(s), Some(p)) = (r, self.project.as_mut()) { if p.dir == d { p.sources = s; } }
+            } else { ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)); }
+        }
         let Some(p) = &self.project else { return };
         let title = format!("{}  ·  {}", p.manifest.title, p.manifest.title_id);
         let q = self.func_filter.to_lowercase();
         let list: Vec<usize> = (0..p.functions.len()).filter(|&i| {
             q.is_empty() || p.functions[i].name.to_lowercase().contains(&q) || p.functions[i].address.to_lowercase().contains(&q)
+                || p.source_of(&p.functions[i]).is_some_and(|s| s.0.to_lowercase().contains(&q))
         }).collect();
         header(ui, "Code", &title);
         let mut pick = None;
         egui::SidePanel::left("funcs").resizable(true).default_width(330.0).min_width(240.0)
             .frame(Frame::new().fill(BG_CARD).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, BORDER)))
             .show_inside(ui, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.func_filter).hint_text("🔍  Function or address").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)));
+                ui.add(egui::TextEdit::singleline(&mut self.func_filter).hint_text("🔍  Function, address or source file").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)));
                 ui.label(RichText::new(format!("{} functions", list.len())).size(12.0).color(TEXT_DIM));
                 ui.add_space(4.0);
                 let fs = &self.project.as_ref().unwrap().functions;
@@ -856,6 +876,10 @@ impl App {
             }); }
         ui.add(egui::Label::new(bold(&f.name, 22.0).color(TEXT)).truncate());
         ui.label(RichText::new(format!("{}  ·  {} bytes  ·  {} callers  ·  {} calls", f.address, f.size, f.callers, f.callees)).color(TEXT_DIM));
+        if let Some((file, direct)) = self.project.as_ref().and_then(|p| p.source_of(&f)) {
+            ui.label(RichText::new(format!("from {}  ({})", file, if *direct { "its own assert names the file" } else { "between functions from that file" }))
+                .color(if *direct { GREEN } else { LIME }));
+        }
         ui.horizontal(|ui| {
             {
                 for (t, label) in [(CodeTab::C, "C"), (CodeTab::Asm, "Assembly")] {

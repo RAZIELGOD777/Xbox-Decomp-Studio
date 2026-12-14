@@ -66,6 +66,17 @@ The studio doesn't ship their data; it downloads it on request. Your own maps ca
 also links other projects for the game (Halo's decompilations, the Android ports, JSRF's and Forza's
 recompilations) whose licences don't allow using their data here.
 
+## Source files from asserts
+
+Many games keep their asserts' `__FILE__` strings even in retail builds (Forza Motorsport keeps 95,
+007: From Russia With Love and Army Men some). A function that names a source file came from it,
+and a run of functions between two from the same `.c`/`.cpp` file in one section came from it too,
+since the linker keeps each object file's code together. When a decompiled project is opened, the
+studio works this out once (`export/source_files.json`, or `--sources <project>`). The Code page
+then shows each function's file and finds functions by file name. On Forza, 658 functions land in 65
+files. The idea comes from [xboxrecomp](https://github.com/sp00nznet/xboxrecomp)'s debug-symbol
+tool (MIT); the implementation is the studio's own.
+
 ## Native runtime
 
 The Xbox has a Pentium III, so its game code is ordinary 32-bit x86. The runtime (`runtime/*.c`, written from

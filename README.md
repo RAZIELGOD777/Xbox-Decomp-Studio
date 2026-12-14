@@ -71,7 +71,7 @@ scratch for this project) runs that code directly on your PC instead of emulatin
 - **GPU stand-in** (`gpu.c`): runs the game's command buffer (jumps, calls, returns), finds DMA objects in
   instance memory, releases semaphores and fences, writes visibility-test reports, handles software
   methods, clears the screen, raises 60 Hz vertical blank interrupts and calls the game's GPU interrupt
-  handler. It does not draw triangles yet. The last finished frame is saved and shown on the Play card.
+  handler. Triangles are drawn by `nv2a.c` (below). The last finished frame is saved and shown on the Play card.
 - **Audio processor** (`apu.c`): the AC97 codec reports ready and the DSPs' command mailbox is answered,
   so DirectSound starts. The voice processor's commands are decoded into per-voice records as on the
   hardware; stream voices play through their scatter lists in real time and notify the driver as each
@@ -102,10 +102,19 @@ scratch for this project) runs that code directly on your PC instead of emulatin
 - **Asynchronous reads past the end of a file** fail at once, as on NT (no status, event or APC);
   Forza's and JSRF's loaders rely on it.
 
-Status (30-second runs): all 8 test games run without crashing. Halo shows its main menu, Black its
-title screen, 007 its legal screen, Close Combat its title background, JSRF its intro logos, Army
+- **Controller (`runtime/usb.c`)**: the first USB host controller (OHCI, written from the public
+  OHCI 1.0 specification: registers, the HCCA, endpoint and transfer descriptor lists, the done queue,
+  IRQ 1) with an Xbox controller plugged into player 1's port: the controller's own hub, then the
+  gamepad behind it (XID descriptors, capabilities, 20-byte input reports, rumble reports taken and
+  ignored). Each game's own USB driver enumerates them as on the console. While a game plays, its
+  window takes the keyboard as the gamepad — arrows d-pad, Enter Start, Backspace Back, Z/Space A,
+  X B, C X, V Y, Q/E left/right trigger, 1/2 white/black, WASD left stick, IJKL right stick — and a
+  joystick on `/dev/input/js*` (Xbox-style layout) works too.
+
+Status (30-second runs): all 8 test games run without crashing. Halo shows its main menu (and with the gamepad goes on through profile, difficulty and into its first level's opening cutscene, drawn in 3D), Black its
+title screen (Start takes it on to the hard disk check and its opening credits), 007 its legal screen, Close Combat its title background, JSRF its intro logos, Army
 Men its intro movie and loading screen, Forza its intro movie, Corvette its legal screens (its TDK
-movie stays black). Halo, Army Men, 007, Corvette and Close Combat make sound. Next: getting into
+movie stays black). Black's and Corvette's XMV movies need a decoder. Halo, Army Men, 007, Corvette and Close Combat make sound. Next: getting into
 menus and 3D scenes, then the effects DSPs.
 
 Debugging aids (environment variables for `runtime/`): `XR_PROBE=addr,…` logs registers each time the
@@ -115,7 +124,9 @@ logs audio processor commands, `XR_AUDIO=0` turns sound off, `XR_VOLUME=0…1` s
 `XR_WAV=file.wav` records it, `XR_NO_DRAW=1` skips drawing, `XR_RASTER_THREADS=n` sets the drawing
 threads, `XR_TRACE_VERTS=n` logs vertices, `XR_DUMP_VP=n` dumps vertex programs, `XR_TRACE_TEX=1` and
 `XR_TRACE_COMB=1` log textures and combiner setups, `XR_TRACE_VERTS_SKIP=n` skips vertices before
-logging, `XR_TRACE_2D=n` logs 2D object methods, `XR_DUMP_RAW=addr:pitch:w:h:file.ppm` saves a buffer, `XR_TRACE_FLIPS=1` logs frames, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
+logging, `XR_TRACE_2D=n` logs 2D object methods, `XR_TRACE_USB=n` logs USB registers and transfers,
+`XR_TRACE_INPUT=1` logs each gamepad report, `XR_PRESS=start@26,a@30+0.5,…` presses buttons at those
+seconds (held 0.15 s or `+seconds`), `XR_TRACE_PCI=1` logs PCI configuration accesses, `XR_DUMP_RAW=addr:pitch:w:h:file.ppm` saves a buffer, `XR_TRACE_FLIPS=1` logs frames, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
 memory at the end (`addr:off` follows a pointer), `XR_PROBE_STR=1` shows the text probe registers point
 to, and the end of every run lists each thread with the kernel call it is in.
 

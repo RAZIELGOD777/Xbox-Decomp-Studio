@@ -112,6 +112,12 @@ void nv2a_frame(void);
 void nv2a_flush(void);      /* draw the queued triangles now */      /* a frame is done: decoded textures are thrown away */
 extern const char *frame_path, *live_path;   /* --frame: where the picture goes; --live: the studio's live view */
 void kernel_interrupt(u32 vector);
+/* ---- USB (usb.c): the host controller and a gamepad */
+extern volatile u32 *usbr;
+extern const char *input_path;
+void usb_write(u32 off, u32 v, u32 old);
+void *usb_thread(void *arg);
+void usb_summary(void);
 
 /* one CPU: game code runs on one thread at a time, as on the Xbox. A thread holds the CPU while it
  * runs game code and lets go when it blocks (waits, sleeps, yields) or its time slice ends. */

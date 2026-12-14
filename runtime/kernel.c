@@ -65,7 +65,10 @@ static int ncsizes;
 #define PPAGES ((CONTIG_END - CONTIG_BASE) >> 12)
 static u8 ppage[PPAGES];
 static void phys_init(void) {
-    for (u32 i = 0; i < 0x60; i++) ppage[i] = 1;
+    /* the first 64 KB stay the system's. The console's kernel sits above that (0x10000 on) but gives
+     * its start-up code back after boot, so games find a few free pages low down: Halo leaves
+     * 0x0-0x60FFF to the system and later takes its handle tables (4 KB, below 16 MB) from there */
+    for (u32 i = 0; i < 0x10; i++) ppage[i] = 1;
     for (u32 i = PPAGES - 5; i < PPAGES; i++) ppage[i] = 1;
     /* the game's own image lives in the console's memory too (here it sits at its own address
      * instead). XR_IMAGE_PAGES=1 takes its pages from the top, as a stricter model of the console's
@@ -1346,7 +1349,12 @@ K(HalReadSMBusValue) {
     return ST_OK;
 }
 K(HalWriteSMBusValue) { UNUSED; return ST_OK; }
-K(HalReadWritePCISpace) { if (!a[5] && a[3]) memset(P(a[3]), 0, a[4]); return 0; }
+K(HalReadWritePCISpace) {
+    /* (Bus, Slot, Register, Buffer, Length, WritePCISpace) */
+    if (getenv("XR_TRACE_PCI")) rt_log("pci: %s bus %u slot %u (device %u function %u) register 0x%02X, %u bytes", a[5] ? "write" : "read", a[0], a[1], a[1] & 31, (a[1] >> 5) & 7, a[2], a[4]);
+    if (!a[5] && a[3]) memset(P(a[3]), 0, a[4]);
+    return 0;
+}
 K(HalRegisterShutdownNotification) { UNUSED; return 0; }
 K(HalIsResetOrShutdownPending) { UNUSED; return 0; }
 K(HalEnableSecureTrayEject) { UNUSED; return 0; }

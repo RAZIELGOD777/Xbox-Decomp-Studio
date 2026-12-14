@@ -189,6 +189,8 @@ pub struct App {
     play_frame: Option<egui::TextureHandle>,
     /// the running game's picture: its file, texture and sequence number
     play_live: Option<(PathBuf, Option<egui::TextureHandle>, u32)>,
+    /// the gamepad as the game window's keyboard holds it
+    play_keys: Arc<std::sync::Mutex<crate::play::Pad>>,
     play_secs: u32,
     play_cancel: Arc<AtomicBool>,
 }
@@ -206,7 +208,7 @@ impl App {
             strsym: None, str_filter: String::new(), str_symbols: false,
             hex: None, hex_section: None, hex_goto: String::new(), hex_scroll: None,
             notes: Default::default(), note_draft: String::new(), note_for: None, toast: None, lang: Lang::C,
-            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
+            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
         };
         a.scan();
         a
@@ -1252,9 +1254,11 @@ impl App {
         self.play_live = Some((crate::play::live_path(g.info.title_id), None, 0));
         self.play_cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.play_cancel.clone();
+        *self.play_keys.lock().unwrap() = [0; 18];
+        let keys = self.play_keys.clone();
         self.log.push(format!("── Play {} ({} s) ──", g.info.title, secs));
         std::thread::spawn(move || {
-            let r = crate::play::play(&g.path, &xbe, g.info.title_id, secs, project.as_deref(), volume, cancel, |_| {});
+            let r = crate::play::play(&g.path, &xbe, g.info.title_id, secs, project.as_deref(), volume, cancel, keys, |_| {});
             let _ = tx.send(r);
         });
     }
@@ -1267,6 +1271,7 @@ impl App {
         let title = self.play_for.as_ref().and_then(|p| self.games.iter().find(|g| &g.path == p))
             .map(|g| g.info.title.clone()).unwrap_or_else(|| "Xbox".into());
         let cancel = self.play_cancel.clone();
+        let keys = self.play_keys.clone();
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("xbox-game"),
             egui::ViewportBuilder::default().with_title(format!("{title} — Xbox Studio")).with_inner_size([960.0, 720.0]),
@@ -1278,6 +1283,7 @@ impl App {
                     ui.centered_and_justified(|ui| { ui.add(egui::Image::new(&tex).fit_to_exact_size(size * k)); });
                 });
                 if ctx.input(|i| i.viewport().close_requested()) { cancel.store(true, Ordering::Relaxed); }
+                *keys.lock().unwrap() = ctx.input(|i| if i.focused { keyboard_pad(i) } else { [0; 18] });
                 if std::env::var("XBOXSTUDIO_GAME_INFO").is_ok() && ctx.cumulative_pass_nr() % 100 == 50 {
                     eprintln!("game window: {:?} showing {:?}", ctx.screen_rect(), tex.size());
                 }
@@ -1692,4 +1698,23 @@ impl App {
             });
         });
     }
+}
+
+/// The keyboard as an Xbox controller (while the game window has focus): arrows d-pad, Enter start,
+/// Backspace back, Z/Space A, X B, C X, V Y, Q/E left/right trigger, 1/2 white/black, WASD left
+/// stick, IJKL right stick.
+fn keyboard_pad(i: &egui::InputState) -> crate::play::Pad {
+    use egui::Key;
+    let k = |key: Key| i.key_down(key);
+    let mut p = [0u8; 18];
+    for (key, bit) in [(Key::ArrowUp, 1u8), (Key::ArrowDown, 2), (Key::ArrowLeft, 4), (Key::ArrowRight, 8), (Key::Enter, 16), (Key::Backspace, 32)] {
+        if k(key) { p[0] |= bit; }
+    }
+    for (keys, byte) in [(&[Key::Z, Key::Space][..], 2), (&[Key::X], 3), (&[Key::C], 4), (&[Key::V], 5), (&[Key::Num2], 6), (&[Key::Num1], 7), (&[Key::Q], 8), (&[Key::E], 9)] {
+        if keys.iter().any(|&key| k(key)) { p[byte] = 255; }
+    }
+    let axis = |neg: Key, pos: Key| (k(pos) as i16 - k(neg) as i16) * 32767;
+    crate::play::pad_stick(&mut p, 0, axis(Key::A, Key::D), axis(Key::S, Key::W));
+    crate::play::pad_stick(&mut p, 1, axis(Key::J, Key::L), axis(Key::K, Key::I));
+    p
 }

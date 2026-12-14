@@ -18,6 +18,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("crypto.c", include_str!("../runtime/crypto.c")),
     ("apu.c", include_str!("../runtime/apu.c")),
     ("nv2a.c", include_str!("../runtime/nv2a.c")),
+    ("usb.c", include_str!("../runtime/usb.c")),
     ("xbox.h", include_str!("../runtime/xbox.h")),
     ("kernel_table.h", include_str!("../runtime/kernel_table.h")),
 ];
@@ -116,7 +117,7 @@ pub fn runtime_binary(log: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
     let out = Command::new("gcc")
         .current_dir(&dir)
         .args(CFLAGS)
-        .args(["main.c", "kernel.c", "disc.c", "gpu.c", "crypto.c", "apu.c", "nv2a.c", "-lm", "-o", "xbox-runtime.new"])
+        .args(["main.c", "kernel.c", "disc.c", "gpu.c", "crypto.c", "apu.c", "nv2a.c", "usb.c", "-lm", "-o", "xbox-runtime.new"])
         .output()
         .map_err(|e| format!("could not run gcc: {e}"))?;
     if !out.status.success() {
@@ -178,9 +179,94 @@ pub fn read_live(path: &Path, last: u32) -> Option<(u32, usize, usize, Vec<u8>)>
     (u32::from_le_bytes(again) == seq).then_some((seq, w, h, rgb))   // not rewritten meanwhile
 }
 
-/// `volume`: sound volume in percent (0: silent).
+/// The gamepad as the game sees it: the 18 bytes of an Xbox controller's report after its header.
+/// Byte 0: d-pad up 1, down 2, left 4, right 8, start 16, back 32, left stick click 64, right 128;
+/// bytes 2-9: A B X Y black white left-trigger right-trigger (0-255); 10-17: left stick x y, right
+/// stick x y (signed 16-bit little-endian, up positive).
+pub type Pad = [u8; 18];
+pub fn pad_stick(p: &mut Pad, i: usize, x: i16, y: i16) {
+    p[10 + 4 * i..12 + 4 * i].copy_from_slice(&x.to_le_bytes());
+    p[12 + 4 * i..14 + 4 * i].copy_from_slice(&y.to_le_bytes());
+}
+
+/// The first Linux joystick (/dev/input/js*), read without blocking; laid out the way Linux's
+/// driver presents Xbox-style pads (buttons A B X Y LB RB back start guide LS RS; axes LX LY LT RX RY
+/// RT, d-pad as axes 6-7).
+struct Joystick { f: Option<std::fs::File>, buttons: [bool; 16], axes: [i16; 8], tried: std::time::Instant }
+impl Joystick {
+    fn new() -> Self { Joystick { f: None, buttons: [false; 16], axes: [0; 8], tried: std::time::Instant::now() - Duration::from_secs(10) } }
+    fn poll(&mut self) -> Option<Pad> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        if self.f.is_none() && self.tried.elapsed() > Duration::from_secs(2) {
+            self.tried = std::time::Instant::now();
+            self.f = (0..4).find_map(|i| std::fs::OpenOptions::new().read(true).custom_flags(0o4000 /* O_NONBLOCK */)
+                .open(format!("/dev/input/js{i}")).ok());
+            self.axes = [0; 8];
+            self.axes[2] = -32767; self.axes[5] = -32767;   // triggers rest at -32767 until they move
+        }
+        let f = self.f.as_mut()?;
+        let mut ev = [0u8; 8];
+        loop {
+            match f.read(&mut ev) {
+                Ok(8) => {
+                    let v = i16::from_le_bytes([ev[4], ev[5]]);
+                    let n = ev[7] as usize;
+                    match ev[6] & 0x7F { 1 if n < 16 => self.buttons[n] = v != 0, 2 if n < 8 => self.axes[n] = v, _ => {} }
+                }
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => { self.f = None; return None; }   // unplugged
+            }
+        }
+        let (b, a) = (&self.buttons, &self.axes);
+        let mut p = [0u8; 18];
+        let dead = |v: i16| if (v as i32).abs() < 7000 { 0 } else { v };
+        if a[7] < -16000 { p[0] |= 1 } if a[7] > 16000 { p[0] |= 2 } if a[6] < -16000 { p[0] |= 4 } if a[6] > 16000 { p[0] |= 8 }
+        if b[7] { p[0] |= 16 } if b[6] { p[0] |= 32 } if b[9] { p[0] |= 64 } if b[10] { p[0] |= 128 }
+        for (i, k) in [0usize, 1, 2, 3, 5, 4].iter().enumerate() { if b[*k] { p[2 + i] = 255; } }   // A B X Y, black = RB, white = LB
+        p[8] = ((a[2] as i32 + 32768) >> 8) as u8;
+        p[9] = ((a[5] as i32 + 32768) >> 8) as u8;
+        pad_stick(&mut p, 0, dead(a[0]), dead(a[1]).saturating_neg());
+        pad_stick(&mut p, 1, dead(a[3]), dead(a[4]).saturating_neg());
+        Some(p)
+    }
+}
+
+/// Where the studio puts the gamepad for the runtime: "XRIN", a sequence number, then the Pad.
+pub fn input_path(title_id: u32) -> PathBuf {
+    data_dir().join("play").join(format!("{title_id:08X}")).join("input.bin")
+}
+
+/// Keep the input file up to date from `keys` (the game window's keyboard) and a joystick, until `stop`.
+fn feed_input(path: PathBuf, keys: Arc<std::sync::Mutex<Pad>>, stop: Arc<AtomicBool>) {
+    use std::os::unix::fs::FileExt;
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path) else { return };
+    let mut hd = [0u8; 32];
+    hd[..4].copy_from_slice(b"XRIN");
+    let _ = f.write_all_at(&hd, 0);
+    let mut js = Joystick::new();
+    let (mut last, mut seq) = ([0u8; 18], 0u32);
+    while !stop.load(Ordering::Relaxed) {
+        let mut p = *keys.lock().unwrap();
+        if let Some(j) = js.poll() {
+            p[0] |= j[0];
+            for i in 2..10 { p[i] = p[i].max(j[i]); }
+            for i in (10..18).step_by(2) { if p[i] == 0 && p[i + 1] == 0 { p[i] = j[i]; p[i + 1] = j[i + 1]; } }
+        }
+        if p != last {
+            seq += 1;
+            let _ = f.write_all_at(&p, 8);
+            let _ = f.write_all_at(&seq.to_le_bytes(), 4);
+            last = p;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+/// `volume`: sound volume in percent (0: silent). `keys`: the gamepad as the keyboard holds it.
 pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Option<&Path>, volume: u32,
-            cancel: Arc<AtomicBool>, mut log: impl FnMut(String)) -> Result<PlayReport, String> {
+            cancel: Arc<AtomicBool>, keys: Arc<std::sync::Mutex<Pad>>, mut log: impl FnMut(String)) -> Result<PlayReport, String> {
     let bin = runtime_binary(&mut log)?;
     let run = data_dir().join("play").join(format!("{title_id:08X}"));
     std::fs::create_dir_all(&run).map_err(|e| e.to_string())?;
@@ -193,6 +279,10 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
     let framef = run.join("frame.ppm");
     let livef = live_path(title_id);
     let _ = std::fs::remove_file(&livef);
+    let inputf = input_path(title_id);
+    let feeding = Arc::new(AtomicBool::new(false));
+    let feeder = { let (p, k, s) = (inputf.clone(), keys, feeding.clone()); std::thread::spawn(move || feed_input(p, k, s)) };
+    for _ in 0..50 { if inputf.exists() { break; } std::thread::sleep(Duration::from_millis(2)); }
     let _ = std::fs::remove_file(&report);
     let _ = std::fs::remove_file(&framef);
     log(format!("Playing on the native runtime for {seconds} s…"));
@@ -205,6 +295,7 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
         .arg("--saves").arg(&saves)
         .arg("--frame").arg(&framef)
         .arg("--live").arg(&livef)
+        .arg("--input").arg(&inputf)
         .env("XR_VOLUME", format!("{:.2}", volume.min(100) as f32 / 100.0))
         .env("XR_AUDIO", if volume == 0 { "0" } else { "1" })
         .stdout(Stdio::null()).stderr(Stdio::null())
@@ -220,6 +311,8 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    feeding.store(true, Ordering::Relaxed);
+    let _ = feeder.join();
     let text = std::fs::read_to_string(&report)
         .map_err(|_| format!("the runtime stopped without a report (log: {})", logf.display()))?;
     let mut r: PlayReport = serde_json::from_str(&text).map_err(|e| format!("report: {e}"))?;

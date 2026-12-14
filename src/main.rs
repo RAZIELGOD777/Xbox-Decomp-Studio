@@ -91,7 +91,7 @@ fn main() -> eframe::Result<()> {
         let xbe = xiso::read_game_xbe(&g).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1) });
         let pd = game.project_dir(&s.projects_dir);
         let pd = project::Project::exported(&pd).then_some(pd);
-        match play::play(&g, &xbe, game.info.title_id, secs, pd.as_deref(), s.play_volume, Arc::new(AtomicBool::new(false)), |m| println!("{m}")) {
+        match play::play(&g, &xbe, game.info.title_id, secs, pd.as_deref(), s.play_volume, Arc::new(AtomicBool::new(false)), Default::default(), |m| println!("{m}")) {
             Ok(r) => {
                 println!("{} — {}", game.info.title, r.headline());
                 if r.status == "crashed" { println!("  {}", r.detail); }

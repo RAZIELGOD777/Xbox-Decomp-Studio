@@ -44,6 +44,9 @@ typedef struct {
 } Voice;
 static Voice voices[256];
 static u32 cur_voice, ssl_base, notifies, lists_done;
+/* buffer voices read their samples through the scatter-gather table: entry i maps bytes
+ * [i*4096, i*4096+4096) of the voice processor's buffer space to a physical page */
+static u32 sge[0x10000], cur_sge, nsge;
 static pthread_mutex_t vp_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static volatile u32 *voice_rec(u32 h) {
@@ -103,6 +106,8 @@ static void vp_method(u32 m, u32 v) {
         if ((r = voice_rec(v))) r[0x54 / 4] = (r[0x54 / 4] & ~0x00040000u) | (v & 0x00040000u);
         break;
     case 0x190: ssl_base = v & 0x3FFFC0; break;     /* SET_CURRENT_SSL: which 64 segments 0x600… address */
+    case 0x804: cur_sge = v & 0xFFFF; break;        /* SET_CURRENT_INBUF_SGE */
+    case 0x808: if (!sge[cur_sge]) nsge++; sge[cur_sge] = v; break;   /* SET_CURRENT_INBUF_SGE_OFFSET: the page */
     case 0x2F8: cur_voice = v & 0xFF; break;        /* SET_CURRENT_VOICE */
     case 0x320: case 0x35C: {                       /* SET_VOICE_SSL_A / _B: first segment << 8 | count */
         int l = m == 0x35C;
@@ -208,6 +213,16 @@ void apu_summary(void) {
         vp_counts[bi] = 0;
     }
     rt_log("apu: %u voice processor methods:%s", vp_methods, b);
+    int shown = 0;
+    for (u32 h = 0; h < 256 && shown < 24; h++) {
+        volatile u32 *r = voice_rec(h);
+        if (!voices[h].on || !r) continue;
+        shown++;
+        rt_log("apu: voice %u%s: format %08X base %06X loop %06X end %06X pos %06X pitch %d vol %08X %08X%s", h,
+               voices[h].paused ? " (paused)" : "", r[1], r[0x20 / 4] & 0xFFFFFF, r[0x24 / 4] & 0xFFFFFF, r[0x5C / 4] & 0xFFFFFF,
+               r[0x58 / 4] & 0xFFFFFF, (int16_t)(r[0x7C / 4] >> 16), r[0x60 / 4], r[0x64 / 4], (r[1] & 0x01000000) ? " stream" : "");
+    }
+    rt_log("apu: %u scatter-gather pages set (entry 0 = %08X, 1 = %08X)", nsge, sge[0], sge[1]);
     rt_log("apu: %u voice-idle traps delivered, %u waiting; %u stream lists played, %u notifiers written", idle_sent,
            idle_tail - idle_head, lists_done, notifies);
 }

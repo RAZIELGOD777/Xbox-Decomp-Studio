@@ -175,25 +175,6 @@ static void method(int sc, u32 m, u32 v) {
 }
 
 /* the push buffer between GET and PUT, in physical memory */
-/* ---- the audio processor's DSPs, for now only their command mailbox: DirectSound posts a command
- * (e.g. "load this effects image") at offset 0x810 of the DSP's first scratch page and waits for the
- * DSP's loader to clear it. Until the DSPs are emulated, commands are acknowledged straight away. */
-static void apu_tick(void) {
-    static u32 acks[2];
-    volatile u32 *apu = (volatile u32 *)(uintptr_t)0xFE800000u;
-    for (int d = 0; d < 2; d++) {                     /* GP (scratch table at 0x2040), EP (0x2048) */
-        u32 tbl = apu[(0x2040 + d * 8) / 4];
-        if (!tbl || tbl >= 0x04000000u) continue;
-        u32 page = *(volatile u32 *)ram(tbl);
-        if (!page || page >= 0x04000000u) continue;
-        volatile u32 *box = (volatile u32 *)ram(page + 0x810);
-        if (*box && *box < 0x100) {                   /* a command number, not other data */
-            if (acks[d]++ < 4) rt_log("apu: %s DSP command %u acknowledged", d ? "EP" : "GP", *box);
-            *box = 0;
-        }
-    }
-}
-
 static int trace = -1;
 static void run_fifo(void) {
     if (trace < 0) trace = getenv("XR_FIFO_TRACE") ? atoi(getenv("XR_FIFO_TRACE")) : 0;
@@ -279,10 +260,11 @@ void *gpu_thread(void *arg) {
             static long delay = -1;
             if (delay < 0) delay = getenv("XR_APU_DELAY_MS") ? atol(getenv("XR_APU_DELAY_MS")) : 0;
             u64 d = (u64)delay * 1000000ull;
-            *(volatile u32 *)(uintptr_t)0xFE820010u = ns > d ? (u32)((ns - d) * 48 / 1000000) : 0;
+            if (apu) apu[0x20010 / 4] = ns > d ? (u32)((ns - d) * 48 / 1000000) : 0;
         }
         if (ac97) *(volatile u32 *)(ac97 + 0x130) |= 0x100;   /* AC97 global status: primary codec ready */
         apu_tick();
+        apu_interrupts(t, ns);
         REG(0x9400) = (u32)(ns << 5);           /* NV_PTIMER_TIME_0/1 */
         REG(0x9410) = (u32)(ns >> 27);
         line = (line + 7) % 525;

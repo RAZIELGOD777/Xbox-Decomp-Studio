@@ -204,6 +204,7 @@ void finish(const char *status, const char *detail) {
             rt_log("last sample: eip %08X eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X",
                    last_regs[0], last_regs[1], last_regs[2], last_regs[3], last_regs[4], last_regs[5], last_regs[6], last_regs[7], last_regs[8]);
             gpu_summary();
+            apu_summary();
             for (int i = 0; i < n_threads && i < 64; i++) {
                 KThreadInfo *t = all_threads[i];
                 if (!t || t->live_slot < 0) continue;     /* gone */
@@ -304,7 +305,10 @@ static int emulate_io(ucontext_t *uc) {
 static const u32 w1c_regs[] = {0x002100u, 0x400100u, 0x600100u, 0x400108u};   /* interrupt status: write 1 to clear */
 /* pages the game cannot touch without us: PMC (its interrupt summary is worked out when read),
  * PFIFO, PGRAPH and PCRTC (their interrupt bits clear when written with 1) */
-static const u32 trap_pages[] = {0xFD000000u, 0xFD002000u, 0xFD400000u, 0xFD600000u, 0xFEC00000u};
+static const u32 trap_pages[] = {0xFD000000u, 0xFD002000u, 0xFD400000u, 0xFD600000u, 0xFEC00000u, 0xFE801000u};
+/* and the audio processor's voice processor command window (methods, as with the GPU) */
+#define VP_LO 0xFE820000u
+#define VP_HI 0xFE830000u
 static __thread u32 trap_page, trap_addr, trap_write, trap_snap[1024];
 /* does this instruction store to memory? (the forms compilers use for device registers) */
 static int is_store(const u8 *p) {
@@ -323,13 +327,14 @@ static int is_store(const u8 *p) {
 }
 static int mmio_trapped(u32 a) {
     for (unsigned i = 0; i < sizeof trap_pages / 4; i++) if ((a & ~0xFFFu) == trap_pages[i]) return 1;
-    return 0;
+    return apu && a >= VP_LO && a < VP_HI;
 }
 static void mmio_protect(int on) {
     if (!mapped_ok[0]) return;
     for (unsigned i = 0; i < sizeof trap_pages / 4; i++)
-        if (trap_pages[i] < 0xFE000000u || ac97)
+        if (trap_pages[i] < 0xFE000000u || (trap_pages[i] >= 0xFEC00000u ? ac97 != NULL : apu != NULL))
         mprotect((void *)(uintptr_t)trap_pages[i], 0x1000, on ? PROT_NONE : PROT_READ | PROT_WRITE);
+    if (apu) mprotect((void *)(uintptr_t)VP_LO, VP_HI - VP_LO, on ? PROT_NONE : PROT_READ | PROT_WRITE);
 }
 static int mmio_write_begin(ucontext_t *uc, u32 addr) {
     if (!mmio_trapped(addr) || trap_page || !gpu) return 0;
@@ -403,6 +408,12 @@ static void on_trap(int sig, siginfo_t *si, void *ctx) {
     if (nprobes && !trap_page && probe_hit(uc)) return;
     uc->uc_mcontext.gregs[REG_EFL] &= ~0x100;
     if (!trap_page) return;
+    if (trap_page >= 0xFE800000u && trap_page < 0xFE880000u) {
+        if (trap_write) apu_write(trap_addr - 0xFE800000u, trap_snap[(trap_addr & 0xFFF) / 4]);
+        mprotect((void *)(uintptr_t)trap_page, 0x1000, PROT_NONE);
+        trap_page = 0;
+        return;
+    }
     if (trap_page == 0xFEC00000u) {
         /* AC97 bus-master channels (0x100 + n*0x10): "reset registers" (control bit 1) finishes at once */
         for (int c = 0; c < 8; c++) ac97[0x100 + c * 0x10 + 0xB] &= ~0x02;
@@ -782,13 +793,13 @@ static void map_hardware(void) {
     };
     for (unsigned i = 0; i < sizeof w / sizeof w[0]; i++) {
         void *m;
-        if (i == 0 || i == 2) {
+        if (i <= 2) {
             /* the GPU's and AC97's registers: the game's view (some pages trapped) and our own untrapped view */
             int fd = memfd_create(w[i].what, 0);
             if (fd < 0 || ftruncate(fd, w[i].n)) { rt_log("could not make the %s", w[i].what); continue; }
             m = mmap((void *)(uintptr_t)w[i].a, w[i].n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
             void *al = mmap(NULL, w[i].n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (al != MAP_FAILED) { if (i == 0) gpu = (volatile u32 *)al; else ac97 = (volatile u8 *)al; }
+            if (al != MAP_FAILED) { if (i == 0) gpu = (volatile u32 *)al; else if (i == 1) apu = (volatile u32 *)al; else ac97 = (volatile u8 *)al; }
         } else
             m = mmap((void *)(uintptr_t)w[i].a, w[i].n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (m == MAP_FAILED || m != (void *)(uintptr_t)w[i].a) rt_log("could not map the %s window at 0x%08X", w[i].what, w[i].a);

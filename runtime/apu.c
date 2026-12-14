@@ -16,7 +16,7 @@ typedef int16_t i16;
 typedef int8_t i8;
 volatile u32 *apu;              /* our untrapped view of the registers */
 #define AREG(o) apu[(o) / 4]
-static inline volatile u32 *ram(u32 phys) { return (volatile u32 *)(uintptr_t)(0x80000000u + (phys & 0x03FFFFFFu)); }
+static inline volatile u32 *ram(u32 phys) { return hw_ram(phys); }
 
 static int trace = -1;
 /* the front end's trap queue: "voice went idle" messages (method 0x8000, parameter = voice handle)

@@ -88,6 +88,22 @@ void kernel_memory_summary(void);
 u32 gpu_stat(int which);           /* 0 frames, 1 vblanks, 2 clears */
 void gpu_display_mode(u32 fb, u32 pitch, u32 format);
 void gpu_save_frame(void);
+/* the render target the 3D engine draws into: its memory, pitch, bytes per pixel, clip rectangle */
+typedef struct { u32 base, pitch, bpp, x0, y0, w, h, swizzled; } Target;
+void gpu_target(Target *t);
+u32 gpu_dma_base(u32 method);       /* the base of the DMA object set with SET_CONTEXT_DMA_* (0x180…) */
+/* memory the GPU and audio processor address: physical memory (64 MB, the top bits are tags such as
+ * 0x80000000), or, from 0x08000000 to 0x0D000000, virtual memory some games give the hardware as is
+ * (its pages also appear at 0x80000000 + address) */
+static inline volatile u32 *hw_ram(u32 a) {
+    u32 p = a & 0x0FFFFFFFu;
+    if (p < 0x08000000u || p >= 0x0D000000u) p &= 0x03FFFFFFu;
+    return (volatile u32 *)(uintptr_t)(0x80000000u + p);
+}
+void nv2a_method(u32 m, u32 v);
+void nv2a_summary(void);
+void nv2a_frame(void);
+void nv2a_flush(void);      /* draw the queued triangles now */      /* a frame is done: decoded textures are thrown away */
 extern const char *frame_path, *live_path;   /* --frame: where the picture goes; --live: the studio's live view */
 void kernel_interrupt(u32 vector);
 
@@ -100,6 +116,7 @@ void hmac_sha1(const u8 *key, u32 klen, const u8 *d1, u32 n1, const u8 *d2, u32 
 void rc4_key(u8 *st, u32 klen, const u8 *key);
 void rc4_crypt(u8 *st, u32 n, u8 *data);
 void cpu_take(void);
+void cpu_take_working(void (*work)(void));
 void cpu_give(void);   /* run the game's handler for an interrupt, if it connected one */
 extern __thread KThreadInfo *cur_thread;
 int thread_count(void);

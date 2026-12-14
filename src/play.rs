@@ -17,6 +17,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("gpu.c", include_str!("../runtime/gpu.c")),
     ("crypto.c", include_str!("../runtime/crypto.c")),
     ("apu.c", include_str!("../runtime/apu.c")),
+    ("nv2a.c", include_str!("../runtime/nv2a.c")),
     ("xbox.h", include_str!("../runtime/xbox.h")),
     ("kernel_table.h", include_str!("../runtime/kernel_table.h")),
 ];
@@ -115,7 +116,7 @@ pub fn runtime_binary(log: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
     let out = Command::new("gcc")
         .current_dir(&dir)
         .args(CFLAGS)
-        .args(["main.c", "kernel.c", "disc.c", "gpu.c", "crypto.c", "apu.c", "-o", "xbox-runtime.new"])
+        .args(["main.c", "kernel.c", "disc.c", "gpu.c", "crypto.c", "apu.c", "nv2a.c", "-lm", "-o", "xbox-runtime.new"])
         .output()
         .map_err(|e| format!("could not run gcc: {e}"))?;
     if !out.status.success() {

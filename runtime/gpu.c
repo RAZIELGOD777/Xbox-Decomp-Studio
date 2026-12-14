@@ -22,7 +22,7 @@ static u32 sema_seen[6];
 static int nsema_seen;
 
 #define REG(o) gpu[(o) / 4]
-static inline volatile u32 *ram(u32 phys) { return (volatile u32 *)(uintptr_t)(0x80000000u + (phys & 0x03FFFFFFu)); }
+static inline volatile u32 *ram(u32 phys) { return hw_ram(phys); }
 
 /* NV_PMC_INTR_0: which units have an interrupt waiting (and enabled) */
 void gpu_update_pmc(void) {
@@ -72,6 +72,7 @@ static volatile u32 clears;
 static u32 done_fb, done_pitch, done_bpp, done_w, done_h;   /* the last finished frame */
 static int surf_bpp(void) { u32 f = surf_format & 0xF; return (f >= 1 && f <= 3) ? 2 : (f == 9 ? 1 : (f == 0xA ? 2 : 4)); }
 static void clear_surface(u32 flags) {
+    nv2a_flush();                                      /* triangles queued before it are drawn first */
     if (!(flags & 0xF0)) return;                       /* depth/stencil only */
     { static u32 seen[8]; static int ns; int k; for (k = 0; k < ns && seen[k] != clear_color; k++) ;
       if (k == ns && ns < 8) { seen[ns++] = clear_color; rt_log("gpu: clear to colour %08X (flags %02X, %ux%u, format %X)", clear_color, flags, (clear_h >> 16) + 1, (clear_v >> 16) + 1, surf_format); } }
@@ -122,17 +123,34 @@ static int swmethods(void) {
     return on;
 }
 
+u32 gpu_dma_base(u32 method) { return dma_base(ctx_dma[((method - 0x180) / 4) & 15]); }
+void gpu_target(Target *t) {
+    t->base = (surf_pitch & 0xFFFF) ? dma_base(ctx_dma[(0x194 - 0x180) / 4]) + surf_color_off : 0;
+    t->pitch = surf_pitch & 0xFFFF;
+    t->bpp = (u32)surf_bpp();
+    t->x0 = surf_clip_h & 0xFFFF; t->w = surf_clip_h >> 16;
+    t->y0 = surf_clip_v & 0xFFFF; t->h = surf_clip_v >> 16;
+    t->swizzled = ((surf_format >> 8) & 0xF) == 2;
+}
+static u32 subch_class[8];
 static void method(int sc, u32 m, u32 v) {
     { static int k = -1; if (k < 0) k = getenv("XR_TRACE_METHODS") ? 60 : 0;
       if (k > 0) { k--; rt_log("gpu: method %04X = %08X", m, v); } }
     if (m >= 0x180 && m < 0x1C0) ctx_dma[(m - 0x180) / 4] = v;
+    if (m == 0) {                                   /* which class the object is: the 3D engine (0x97)? */
+        u32 inst = object_inst(v);
+        subch_class[sc] = inst != 0xFFFFFFFFu ? gpu[(0x700000 + inst) / 4] & 0xFF : 0;
+    }
+    static int draw = -1;
+    if (draw < 0) draw = !getenv("XR_NO_DRAW");
+    if (draw && subch_class[sc] == 0x97 && m >= 0x100) nv2a_method(m, v);
     counts[sc][(m >> 2) & 2047]++;
     switch (m) {
     case 0x0000: subch_obj[sc] = v; break;                          /* bind an object to the subchannel */
     case 0x0050: REG(0x800048) = v; break;                          /* SET_REFERENCE: the channel's REF */
     case 0x0064: ch_sema_off = v; break;                            /* channel semaphore offset */
     case 0x0060: ch_sema_ctx = v; break;                            /* channel semaphore DMA object */
-    case 0x006C: *ram(dma_base(ch_sema_ctx) + ch_sema_off) = v; semas++; break;   /* … release */
+    case 0x006C: nv2a_flush(); *ram(dma_base(ch_sema_ctx) + ch_sema_off) = v; semas++; break;   /* … release */
     case 0x1D6C:                                                    /* kelvin: SET_SEMAPHORE_OFFSET */
         sema_off = v;
         if (nsema_seen < 6) {
@@ -141,9 +159,10 @@ static void method(int sc, u32 m, u32 v) {
             if (!dup) sema_seen[nsema_seen++] = v;
         }
         break;
-    case 0x1D70: *ram(dma_base(ctx_dma[(0x1A4 - 0x180) / 4]) + sema_off) = v; semas++; break;   /* BACK_END_WRITE_SEMAPHORE_RELEASE */
-    case 0x0100: if (v && swmethods()) software_method(sc, m, v); break;   /* NO_OPERATION */
+    case 0x1D70: nv2a_flush(); *ram(dma_base(ctx_dma[(0x1A4 - 0x180) / 4]) + sema_off) = v; semas++; break;   /* BACK_END_WRITE_SEMAPHORE_RELEASE */
+    case 0x0100: if (v && swmethods()) { nv2a_flush(); software_method(sc, m, v); } break;   /* NO_OPERATION */
     case 0x17D0: {                                                  /* GET_REPORT: type << 24 | offset */
+        nv2a_flush();
         /* a report: 64-bit timestamp, the value (pixels that passed the depth test: none, since
          * nothing is drawn yet), and a status word that is 0 once written */
         u32 at = dma_base(ctx_dma[(0x1A8 - 0x180) / 4]) + (v & 0xFFFFFF);
@@ -157,6 +176,8 @@ static void method(int sc, u32 m, u32 v) {
     }
     case 0x0130:                                                    /* FLIP_STALL: a frame is done */
         flips++;
+        nv2a_frame();
+        if (getenv("XR_TRACE_FLIPS") && flips % 25 == 0) rt_log("gpu: flip %u", flips);
         if ((surf_pitch & 0xFFFF) && ((surf_format >> 8) & 0xF) != 2) {
             done_fb = dma_base(ctx_dma[(0x194 - 0x180) / 4]) + surf_color_off;
             done_pitch = surf_pitch & 0xFFFF;
@@ -234,14 +255,25 @@ static u64 now_ns(void) {
 }
 
 /* the game's GPU interrupt handler, at device IRQL, holding the CPU */
-static u32 isr_calls;
+static u32 isr_calls, wbc_flushes;
+static u64 t_fifo, t_isr;          /* time the GPU thread spent on commands, in the interrupt handler */
 static u32 ov_taken, ov_buf, ov_vblank;   /* the overlay: a buffer was shown, which, when */
 static void live_frame(void);
+/* the GPU's work between interrupts: take commands; a write-back flush the game asked for is done
+ * once the commands before it are (NV_PFB_WBC bit 16: games wait for it to clear) */
+static void gpu_work(void) {
+    u64 t0 = now_ns();
+    int flush = (REG(0x100410) & 0x10000) != 0;      /* asked before these commands were taken */
+    run_fifo();
+    nv2a_flush();                                    /* what the commands drew is in memory now */
+    t_fifo += now_ns() - t0;
+    if (flush && !nop_wait) { REG(0x100410) &= ~0x10000u; wbc_flushes++; }
+}
 static void gpu_isr(KThreadInfo *t) {
     isr_calls++;
     u8 old = *(u8 *)(t->kpcr + 0x24);
     *(u8 *)(t->kpcr + 0x24) = 0x1B;
-    cpu_take();
+    cpu_take_working(gpu_work);        /* the game may be waiting for the GPU meanwhile */
     kernel_interrupt(0x33);            /* the GPU is IRQ 3 */
     cpu_give();
     *(u8 *)(t->kpcr + 0x24) = old;
@@ -256,12 +288,11 @@ void *gpu_thread(void *arg) {
     u32 line = 0;
     while (!quitting) {
         /* idle: write-back flush done, FIFO cache empty, run-out empty, pusher not busy, graphics idle */
-        if (REG(0x100410) & 0x10000) REG(0x100410) &= ~0x10000u;
         REG(0x3214) |= 0x10;
         REG(0x2400) |= 0x10;
         REG(0x3220) &= ~0x10u;
         REG(0x400700) = 0;
-        run_fifo();
+        gpu_work();
         u64 now = now_ns(), ns = now - start;
         {   /* APU: the 48 kHz sample counter (XR_APU_DELAY_MS to start it late, for testing) */
             static long delay = -1;
@@ -286,10 +317,10 @@ void *gpu_thread(void *arg) {
              * clears and NV_PVIDEO_INTR says which were taken */
             if (REG(0x8700)) { ov_taken = 1; ov_buf = (REG(0x8700) & 1) ? 0 : 1; ov_vblank = vblanks; overlay_frames++; REG(0x8100) |= (REG(0x8700) & 1) | ((REG(0x8700) & 0x10) ? 0x10 : 0); REG(0x8700) = 0; }
             gpu_update_pmc();
-            if (REG(0x100) & 0x01000000) { gpu_isr(t); last_isr = now; }
+            if (REG(0x100) & 0x01000000) { u64 t0 = now_ns(); gpu_isr(t); t_isr += now_ns() - t0; last_isr = now; }
         }
         /* other pending GPU interrupts (software methods, …): the handler runs again every ms until cleared */
-        if (REG(0x100) && (REG(0x140) & 1) && (nop_wait || now - last_isr > 1000000ull)) { gpu_isr(t); last_isr = now; }
+        if (REG(0x100) && (REG(0x140) & 1) && (nop_wait || now - last_isr > 1000000ull)) { u64 t0 = now_ns(); gpu_isr(t); t_isr += now_ns() - t0; last_isr = now; }
         usleep(100);
     }
     return NULL;
@@ -398,8 +429,12 @@ u32 gpu_stat(int which) { return which == 0 ? flips : which == 1 ? vblanks : cle
 
 void gpu_summary(void) {
     gpu_save_frame();
+    rt_log("gpu: commands GET %08X PUT %08X%s; PGRAPH interrupts %08X, PMC %08X, flush bit %u", REG(0x3244), REG(0x3240),
+           nop_wait ? " (waiting on a software method)" : "", REG(0x400100), REG(0x100), (REG(0x100410) >> 16) & 1);
+    nv2a_summary();
     rt_log("gpu: %u command words, %u semaphores, %u flips, %u vblanks, %u odd commands", words, semas, flips, vblanks, odd_cmds);
-    rt_log("gpu: %u reports written, interrupt handler called %u times, %u overlay (movie) frames", reports, isr_calls, overlay_frames);
+    rt_log("gpu: %u reports written, interrupt handler called %u times, %u overlay (movie) frames, %u write-back flushes; %.1f s on commands, %.1f s in the interrupt handler",
+           reports, isr_calls, overlay_frames, wbc_flushes, t_fifo / 1e9, t_isr / 1e9);
     rt_log("gpu: %u clears; display at %08X (format %u, pitch %u); last frame %08X %ux%u pitch %u", clears,
            REG(0x600800) ? REG(0x600800) : disp_fb, disp_format, disp_pitch, done_fb, done_w, done_h, done_pitch);
     if (nsema_seen) {

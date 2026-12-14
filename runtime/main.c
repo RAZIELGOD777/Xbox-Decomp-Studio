@@ -530,12 +530,25 @@ static volatile int cpu_waiting;
 static pthread_t cpu_owner;
 static volatile int cpu_owned;
 static __thread int cpu_depth;
-void cpu_take(void) {
+void cpu_take(void) { cpu_take_working(NULL); }
+/* the same, doing `work` every 200 µs while waiting (the GPU keeps taking commands meanwhile) */
+void cpu_take_working(void (*work)(void)) {
     if (cpu_depth++) return;
     pthread_mutex_lock(&cpu_m);
     u32 me = cpu_next++;
     cpu_waiting++;
-    while (cpu_serving != me) pthread_cond_wait(&cpu_c, &cpu_m);
+    while (cpu_serving != me) {
+        if (!work) { pthread_cond_wait(&cpu_c, &cpu_m); continue; }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 200000;
+        if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+        if (pthread_cond_timedwait(&cpu_c, &cpu_m, &ts) && cpu_serving != me) {
+            pthread_mutex_unlock(&cpu_m);
+            work();
+            pthread_mutex_lock(&cpu_m);
+        }
+    }
     cpu_waiting--;
     cpu_owner = pthread_self();
     cpu_owned = 1;

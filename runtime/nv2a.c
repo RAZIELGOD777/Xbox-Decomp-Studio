@@ -191,6 +191,7 @@ static void vertex(float in[16][4]) {
     float o[13][4];
     memset(o, 0, sizeof o);
     o[3][3] = o[4][3] = 1;
+    o[9][3] = o[10][3] = o[11][3] = o[12][3] = 1;
     if ((exec_mode & 3) == 2) run_program(in, o);
     else {                                                    /* the fixed transform: position by the composite matrix */
         for (int j = 0; j < 4; j++)
@@ -202,6 +203,7 @@ static void vertex(float in[16][4]) {
     }
     Vtx x;
     memcpy(x.pos, o[0], sizeof x.pos);
+    x.pos[0] *= (float)tgt.ax; x.pos[1] *= (float)tgt.ay;    /* anti-aliased surfaces: samples, not pixels */
     memcpy(x.col, o[3], sizeof x.col);
     memcpy(x.spec, o[4], sizeof x.spec);
     for (int t = 0; t < 4; t++) memcpy(x.tex[t], o[9 + t], sizeof x.tex[t]);
@@ -506,11 +508,19 @@ static inline void sample(const Tex *t, float s, float tt, float out[4]) {
  * blending (0x0304 on, 0x0344 / 0x0348 source / destination factor, 0x034C constant colour,
  * 0x0350 equation), colour mask (0x0358); the functions and factors are OpenGL's numbers */
 static u32 alpha_test, alpha_func = 0x207, alpha_ref, blend_on, blend_src = 1, blend_dst = 0, blend_col, blend_eq = 0x8006, color_mask = 0x01010101;
+static u32 depth_test, depth_func = 0x201, depth_write = 1;
+/* the register combiners: per general stage, colour and alpha input words (A B C D, 8 bits each),
+ * output words, two constant colours; the control word (stages, mux bit, per-stage constants); the
+ * final combiner's two words and constants; fog colour; the texture stages' modes (5 bits each) */
+static u32 cc_in[8], ca_in[8], cc_out[8], ca_out[8], cf0[8], cf1[8], comb_ctl, fin0, fin1, fin_c[2], fog_col, shader_prog, comb_seen;
 /* what a draw's pixels need, kept with its triangles until they are drawn */
 typedef struct {
     Target tgt;
     Tex tex[4];
     u32 alpha_test, alpha_func, alpha_ref, blend_on, blend_src, blend_dst, blend_col, blend_eq, color_mask;
+    u32 depth_test, depth_func, depth_write;
+    u32 comb, cc_in[8], ca_in[8], cc_out[8], ca_out[8], cf0[8], cf1[8], comb_ctl, fin0, fin1, fin_c[2], fog_col, shader_prog;
+    const u32 *smx, *smy;          /* swizzled target: Morton tables */
 } PixState;
 static inline int compare(u32 func, float a, float b) {
     switch (func & 7) {
@@ -542,6 +552,87 @@ static inline float clampf(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
 static inline float mn3(float a, float b, float c) { float m = a < b ? a : b; return m < c ? m : c; }
 static inline float mx3(float a, float b, float c) { float m = a > b ? a : b; return m > c ? m : c; }
 #define NA 25                                  /* interpolated: colour 4, specular 4, 4 × texture 4, q */
+/* ---- the register combiners, per pixel. Registers: 0 zero, 1/2 the constant colours, 3 fog, 4/5
+ * the vertex colours, 8-11 the textures, 12/13 spare 0/1; the final combiner also has 14 (spare 0 +
+ * colour 1) and 15 (E × F). An input is a register's colour or alpha (bit 4), mapped (bits 5-7). */
+static inline float cmap(float x, u32 m) {
+    switch (m) {
+    case 0: return x < 0 ? 0 : x;                               /* unsigned */
+    case 1: return 1 - clampf(x);                               /* unsigned, inverted */
+    case 2: return 2 * (x < 0 ? 0 : x) - 1;                     /* expand */
+    case 3: return 1 - 2 * (x < 0 ? 0 : x);                     /* expand, negated */
+    case 4: return (x < 0 ? 0 : x) - 0.5f;                      /* half bias */
+    case 5: return 0.5f - (x < 0 ? 0 : x);
+    case 6: return x;                                           /* signed */
+    default: return -x;
+    }
+}
+static inline void in_rgb(float r[16][4], u32 b, float o[3]) {
+    const float *g = r[b & 15];
+    for (int k = 0; k < 3; k++) o[k] = cmap((b & 16) ? g[3] : g[k], (b >> 5) & 7);
+}
+static inline float in_a(float r[16][4], u32 b) { const float *g = r[b & 15]; return cmap((b & 16) ? g[3] : g[2], (b >> 5) & 7); }
+static inline void unpack(u32 c, float o[4]) { o[0] = ((c >> 16) & 255) / 255.0f; o[1] = ((c >> 8) & 255) / 255.0f; o[2] = (c & 255) / 255.0f; o[3] = (c >> 24) / 255.0f; }
+static inline float cop(float x, u32 op) {
+    switch (op) {
+    case 1: x -= 0.5f; break;
+    case 2: x *= 2; break;
+    case 3: x = 2 * (x - 0.5f); break;
+    case 4: x *= 4; break;
+    case 6: x *= 0.5f; break;
+    }
+    return x < -1 ? -1 : x > 1 ? 1 : x;
+}
+static void combine(const PixState *ps, float r[16][4], float out[4]) {
+    u32 n = ps->comb_ctl & 0xFF;
+    if (n > 8) n = 8;
+    for (u32 st = 0; st < n; st++) {
+        unpack(ps->cf0[(ps->comb_ctl & 0x1000) ? st : 0], r[1]);
+        unpack(ps->cf1[(ps->comb_ctl & 0x10000) ? st : 0], r[2]);
+        u32 ci = ps->cc_in[st], co = ps->cc_out[st], ai = ps->ca_in[st], ao = ps->ca_out[st];
+        float A[3], B[3], C[3], D[3], ab[3], cd[3], sum[3];
+        in_rgb(r, ci >> 24, A); in_rgb(r, ci >> 16, B); in_rgb(r, ci >> 8, C); in_rgb(r, ci, D);
+        if (co & 0x2000) { float d = A[0] * B[0] + A[1] * B[1] + A[2] * B[2]; ab[0] = ab[1] = ab[2] = d; }
+        else for (int k = 0; k < 3; k++) ab[k] = A[k] * B[k];
+        if (co & 0x1000) { float d = C[0] * D[0] + C[1] * D[1] + C[2] * D[2]; cd[0] = cd[1] = cd[2] = d; }
+        else for (int k = 0; k < 3; k++) cd[k] = C[k] * D[k];
+        int mux = (ps->comb_ctl & 0x100) ? r[12][3] >= 0.5f : ((int)(r[12][3] * 255 + 0.5f) & 1);
+        for (int k = 0; k < 3; k++) sum[k] = (co & 0x4000) ? (mux ? cd[k] : ab[k]) : ab[k] + cd[k];
+        u32 op = (co >> 15) & 7;
+        float aA = in_a(r, ai >> 24), aB = in_a(r, ai >> 16), aC = in_a(r, ai >> 8), aD = in_a(r, ai);
+        float aab = aA * aB, acd = aC * aD, asum = (ao & 0x4000) ? (mux ? acd : aab) : aab + acd;
+        u32 aop = (ao >> 15) & 7;
+        /* write: colour parts, then alpha parts (all from the values before this stage) */
+        float res[3][3] = {{0}}, ares[3];
+        for (int k = 0; k < 3; k++) { res[0][k] = cop(ab[k], op); res[1][k] = cop(cd[k], op); res[2][k] = cop(sum[k], op); }
+        ares[0] = cop(aab, aop); ares[1] = cop(acd, aop); ares[2] = cop(asum, aop);
+        u32 cd_dst = co & 15, ab_dst = (co >> 4) & 15, sum_dst = (co >> 8) & 15;
+        if (ab_dst) memcpy(r[ab_dst], res[0], sizeof res[0]);
+        if (cd_dst) memcpy(r[cd_dst], res[1], sizeof res[1]);
+        if (sum_dst) memcpy(r[sum_dst], res[2], sizeof res[2]);
+        u32 acd_dst = ao & 15, aab_dst = (ao >> 4) & 15, asum_dst = (ao >> 8) & 15;
+        if (aab_dst) r[aab_dst][3] = ares[0];
+        if (acd_dst) r[acd_dst][3] = ares[1];
+        if (asum_dst) r[asum_dst][3] = ares[2];
+        if ((co & 0x80000) && ab_dst) r[ab_dst][3] = res[0][2];        /* blue to alpha */
+        if ((co & 0x40000) && cd_dst) r[cd_dst][3] = res[1][2];
+    }
+    /* the final combiner: A·B + (1 − A)·C + D, alpha G */
+    unpack(ps->fin_c[0], r[1]);
+    unpack(ps->fin_c[1], r[2]);
+    float E[3], F[3];
+    in_rgb(r, ps->fin1 >> 24, E); in_rgb(r, ps->fin1 >> 16, F);
+    for (int k = 0; k < 3; k++) { r[15][k] = E[k] * F[k]; r[14][k] = clampf(r[12][k] + r[5][k]); }
+    r[14][3] = r[12][3]; r[15][3] = 0;
+    for (int k = 0; k < 16; k++) for (int c = 0; c < 4; c++) if (k != 0) r[k][c] = r[k][c];
+    float A[3], B[3], C[3], D[3];
+    in_rgb(r, ps->fin0 >> 24, A); in_rgb(r, ps->fin0 >> 16, B); in_rgb(r, ps->fin0 >> 8, C); in_rgb(r, ps->fin0, D);
+    for (int k = 0; k < 3; k++) {
+        float a = clampf(A[k]);
+        out[k] = clampf(a * clampf(B[k]) + (1 - a) * clampf(C[k]) + clampf(D[k]));
+    }
+    out[3] = clampf(in_a(r, ps->fin1 >> 8));
+}
 #define BAND 4                                 /* rows a band */
 static void raster_one(const PixState *ps, const Vtx *a, const Vtx *b, const Vtx *c, int part, int parts) {
     const Target *tg = &ps->tgt;
@@ -563,20 +654,24 @@ static void raster_one(const PixState *ps, const Vtx *a, const Vtx *b, const Vtx
     float e2 = 1 - e0 - e1, dx2 = -dx0 - dx1, dy2 = -dy0 - dy1;
     /* attributes, divided by w for perspective (q = 1/w), interpolated linearly, then multiplied back */
     const Vtx *v[3] = {a, b, c};
-    int t0 = ps->tex[0].on, na = t0 ? 10 : 4;
+    int comb = ps->comb, t0 = ps->tex[0].on, na = comb ? 24 : t0 ? 10 : 4;
     float at[3][NA];
     for (int i = 0; i < 3; i++) {
         float w = v[i]->pos[3], q = (w > 1e-6f && isfinite(w)) ? 1.0f / w : 1.0f;
-        for (int k = 0; k < 4; k++) at[i][k] = v[i]->col[k] * q;
-        at[i][8] = v[i]->tex[0][0] * q; at[i][9] = v[i]->tex[0][1] * q;
+        for (int k = 0; k < 4; k++) { at[i][k] = v[i]->col[k] * q; at[i][4 + k] = v[i]->spec[k] * q; }
+        for (int t = 0; t < 4; t++) for (int k = 0; k < 4; k++) at[i][8 + 4 * t + k] = v[i]->tex[t][k] * q;
         at[i][24] = q;
     }
     float g0[NA], gx[NA], gy[NA];
     for (int k = 0; k < NA; k++) {
-        if ((k >= na && k < 24) || (k >= 4 && k < 8)) continue;
+        if (k >= na && k < 24) continue;
+        if (!comb && k >= 4 && k < 8) continue;
         float A = at[0][k], B = at[1][k] - A, C = at[2][k] - A;
         g0[k] = A + e1 * B + e2 * C; gx[k] = dx1 * B + dx2 * C; gy[k] = dy1 * B + dy2 * C;
     }
+    float zg0, zgx, zgy;
+    {   float A = a->pos[2], B = b->pos[2] - A, C = c->pos[2] - A;
+        zg0 = A + e1 * B + e2 * C; zgx = dx1 * B + dx2 * C; zgy = dy1 * B + dy2 * C; }
     const float eps = -1e-5f;
     for (; y < maxy; y++) {
         if (((y / BAND) % parts) != part) { y += BAND * (parts - 1) - 1; continue; }   /* the others' bands */
@@ -595,20 +690,56 @@ static void raster_one(const PixState *ps, const Vtx *a, const Vtx *b, const Vtx
         if (xs < minx) xs = minx;
         if (xe >= maxx) xe = maxx - 1;
         if (xs > xe) continue;
-        u8 *row = (u8 *)ram(tg->base + (u32)y * tg->pitch);
+        u8 *row = tg->swizzled ? (u8 *)ram(tg->base) : (u8 *)ram(tg->base + (u32)y * tg->pitch);
+        u8 *zrow = tg->zbase ? (u8 *)ram(tg->zbase + (u32)y * tg->zpitch) : NULL;
         for (int x = xs; x <= xe; x++) {
             float px = x + 0.5f, q = g0[24] + gx[24] * px + gy[24] * py, iq = q != 0 ? 1.0f / q : 1.0f;
             float s[4], d[4];
+            u32 zv = 0;
+            if (ps->depth_test || ps->depth_write) {          /* depth: screen-space z, linear */
+                float z = zg0 + zgx * px + zgy * py;
+                float zmax = tg->zfmt == 2 ? 16777215.0f : 65535.0f;
+                zv = z <= 0 ? 0 : z >= zmax ? (u32)zmax : (u32)z;
+                if (ps->depth_test) {
+                    u32 old = tg->zfmt == 2 ? ((u32 *)zrow)[x] >> 8 : ((u16 *)zrow)[x];
+                    if (!compare(ps->depth_func, (float)zv, (float)old)) continue;
+                }
+            }
+            if (comb) {
+                float r[16][4];
+                memset(r, 0, sizeof r);
+                for (int k = 0; k < 4; k++) { r[4][k] = clampf((g0[k] + gx[k] * px + gy[k] * py) * iq); r[5][k] = clampf((g0[4 + k] + gx[4 + k] * px + gy[4 + k] * py) * iq); }
+                unpack(ps->fog_col, r[3]); r[3][3] = 1;
+                for (int t = 0; t < 4; t++) {
+                    u32 mode = (ps->shader_prog >> (5 * t)) & 31;
+                    if (!mode) continue;
+                    float tc[4];
+                    for (int k = 0; k < 4; k++) tc[k] = (g0[8 + 4 * t + k] + gx[8 + 4 * t + k] * px + gy[8 + 4 * t + k] * py) * iq;
+                    if (mode == 4) { for (int k = 0; k < 4; k++) r[8 + t][k] = clampf(tc[k]); continue; }   /* pass through */
+                    if (mode > 3 || !ps->tex[t].on) continue;
+                    float qq = mode == 1 && tc[3] != 0 ? 1.0f / tc[3] : 1.0f;
+                    sample(&ps->tex[t], tc[0] * qq, tc[1] * qq, r[8 + t]);
+                }
+                r[12][3] = r[8][3];                               /* spare 0's alpha starts as texture 0's */
+                combine(ps, r, s);
+            } else {
             for (int k = 0; k < 4; k++) s[k] = clampf((g0[k] + gx[k] * px + gy[k] * py) * iq);
             if (t0) {
                 float tc[4];
                 sample(&ps->tex[0], (g0[8] + gx[8] * px + gy[8] * py) * iq, (g0[9] + gx[9] * px + gy[9] * py) * iq, tc);
                 for (int k = 0; k < 4; k++) s[k] *= tc[k];
             }
+            }
             if (ps->alpha_test && !compare(ps->alpha_func, s[3] * 255.0f, (float)(ps->alpha_ref & 255))) continue;
+            if (ps->depth_write) {
+                if (tg->zfmt == 2) ((u32 *)zrow)[x] = (((u32 *)zrow)[x] & 0xFF) | zv << 8;
+                else ((u16 *)zrow)[x] = (u16)zv;
+            }
+            u8 *pp = tg->swizzled ? row + (ps->smx[x] | ps->smy[y]) * tg->bpp : row + x * tg->bpp;
             u32 old;
-            if (tg->bpp == 4) { old = ((u32 *)row)[x]; d[0] = ((old >> 16) & 255) / 255.0f; d[1] = ((old >> 8) & 255) / 255.0f; d[2] = (old & 255) / 255.0f; d[3] = (old >> 24) / 255.0f; }
-            else { old = ((u16 *)row)[x]; d[0] = ((old >> 11) & 31) / 31.0f; d[1] = ((old >> 5) & 63) / 63.0f; d[2] = (old & 31) / 31.0f; d[3] = 1; }
+            if (tg->bpp == 4) { old = *(u32 *)pp; d[0] = ((old >> 16) & 255) / 255.0f; d[1] = ((old >> 8) & 255) / 255.0f; d[2] = (old & 255) / 255.0f; d[3] = (old >> 24) / 255.0f; }
+            else if (tg->r555) { old = *(u16 *)pp; d[0] = ((old >> 10) & 31) / 31.0f; d[1] = ((old >> 5) & 31) / 31.0f; d[2] = (old & 31) / 31.0f; d[3] = 1; }
+            else { old = *(u16 *)pp; d[0] = ((old >> 11) & 31) / 31.0f; d[1] = ((old >> 5) & 63) / 63.0f; d[2] = (old & 31) / 31.0f; d[3] = 1; }
             float o[4];
             if (ps->blend_on) {
                 for (int k = 0; k < 4; k++) {
@@ -630,9 +761,10 @@ static void raster_one(const PixState *ps, const Vtx *a, const Vtx *b, const Vtx
             if (!(cm & 0x00000001)) o[2] = d[2];
             if (!(cm & 0x01000000)) o[3] = d[3];
             if (tg->bpp == 4)
-                ((u32 *)row)[x] = (u32)(o[3] * 255 + 0.5f) << 24 | (u32)(o[0] * 255 + 0.5f) << 16 | (u32)(o[1] * 255 + 0.5f) << 8 | (u32)(o[2] * 255 + 0.5f);
+                *(u32 *)pp = (u32)(o[3] * 255 + 0.5f) << 24 | (u32)(o[0] * 255 + 0.5f) << 16 | (u32)(o[1] * 255 + 0.5f) << 8 | (u32)(o[2] * 255 + 0.5f);
             else
-                ((u16 *)row)[x] = (u16)((u32)(o[0] * 31 + 0.5f) << 11 | (u32)(o[1] * 63 + 0.5f) << 5 | (u32)(o[2] * 31 + 0.5f));
+                *(u16 *)pp = tg->r555 ? (u16)((u32)(o[0] * 31 + 0.5f) << 10 | (u32)(o[1] * 31 + 0.5f) << 5 | (u32)(o[2] * 31 + 0.5f))
+                                      : (u16)((u32)(o[0] * 31 + 0.5f) << 11 | (u32)(o[1] * 63 + 0.5f) << 5 | (u32)(o[2] * 31 + 0.5f));
         }
     }
 }
@@ -707,7 +839,7 @@ static int queued_target_overlaps(u32 base, u32 size) {
     return 0;
 }
 static void enqueue(const Vtx *a, const Vtx *b, const Vtx *c) {
-    if (!tgt.base || tgt.swizzled) return;
+    if (!tgt.base || (tgt.swizzled && (tgt.sw > 4096 || tgt.sh > 4096))) return;
     float x0 = a->pos[0], y0 = a->pos[1], x1 = b->pos[0], y1 = b->pos[1], x2 = c->pos[0], y2 = c->pos[1];
     if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && isfinite(x2) && isfinite(y2))) return;
     float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
@@ -724,6 +856,36 @@ static void enqueue(const Vtx *a, const Vtx *b, const Vtx *c) {
         ps->alpha_test = alpha_test; ps->alpha_func = alpha_func; ps->alpha_ref = alpha_ref;
         ps->blend_on = blend_on; ps->blend_src = blend_src; ps->blend_dst = blend_dst; ps->blend_col = blend_col;
         ps->blend_eq = blend_eq; ps->color_mask = color_mask;
+        ps->comb = comb_seen && (comb_ctl & 0xFF);
+        if (getenv("XR_TRACE_COMB")) { static u32 seen[64]; static int ns; u32 key = comb_ctl * 31 + shader_prog * 7 + fin0 * 13 + fin1 * 17 + cc_in[0] * 3 + cc_out[0] * 5 + ca_in[0] * 11 + (tex[0].on ? tex[0].fmt : 0xFF) * 19 + blend_on * 23 + blend_src * 29 + blend_dst * 37; int k;
+            for (k = 0; k < ns && seen[k] != key; k++) ;
+            if (k == ns && ns < 64) { seen[ns++] = key;
+            rt_log("nv2a: draw state: blend %u (%X %X eq %X), alpha test %u, target %08X %ux%u bpp %u, tex0 format %02X", blend_on, blend_src, blend_dst, blend_eq, alpha_test, tgt.base, tgt.w, tgt.h, tgt.bpp, tex[0].on ? tex[0].fmt : 0xFF);
+            rt_log("nv2a: combiners: control %08X, shader %08X, final %08X %08X, consts %08X %08X tex0 %d", comb_ctl, shader_prog, fin0, fin1, fin_c[0], fin_c[1], tex[0].on);
+            for (u32 st = 0; st < (comb_ctl & 0xFF) && st < 8; st++)
+                rt_log("   stage %u: colour in %08X out %08X, alpha in %08X out %08X, c0 %08X c1 %08X", st, cc_in[st], cc_out[st], ca_in[st], ca_out[st], cf0[st], cf1[st]); } }
+        if (ps->comb) {
+            memcpy(ps->cc_in, cc_in, sizeof cc_in); memcpy(ps->ca_in, ca_in, sizeof ca_in);
+            memcpy(ps->cc_out, cc_out, sizeof cc_out); memcpy(ps->ca_out, ca_out, sizeof ca_out);
+            memcpy(ps->cf0, cf0, sizeof cf0); memcpy(ps->cf1, cf1, sizeof cf1);
+            ps->comb_ctl = comb_ctl; ps->fin0 = fin0; ps->fin1 = fin1; ps->fin_c[0] = fin_c[0]; ps->fin_c[1] = fin_c[1];
+            ps->fog_col = fog_col; ps->shader_prog = shader_prog;
+        }
+        ps->depth_test = depth_test && tgt.zbase; ps->depth_func = depth_func; ps->depth_write = depth_write && tgt.zbase;
+        ps->smx = ps->smy = NULL;
+        if (tgt.swizzled) {                                   /* Morton tables for the target's size */
+            static u32 tabs[8][2][4096], tw[8], th[8];
+            int k;
+            for (k = 0; k < 8 && !(tw[k] == tgt.sw && th[k] == tgt.sh); k++) ;
+            if (k == 8) {
+                static int next;
+                k = next++ & 7;
+                for (u32 x = 0; x < tgt.sw && x < 4096; x++) tabs[k][0][x] = morton(x, 0, tgt.sw, tgt.sh);
+                for (u32 y = 0; y < tgt.sh && y < 4096; y++) tabs[k][1][y] = morton(0, y, tgt.sw, tgt.sh);
+                tw[k] = tgt.sw; th[k] = tgt.sh;
+            }
+            ps->smx = tabs[k][0]; ps->smy = tabs[k][1];
+        }
         cur_state = (int)nstates++;
     }
     Tri *t = &queue[nq++];
@@ -811,9 +973,25 @@ void nv2a_method(u32 m, u32 v) {
         if (i == 0 && k == 1) { float in[16][4]; memcpy(in, attr, sizeof in); vertex(in); }
         return;
     }
+    if (m >= 0x0260 && m < 0x0280) { ca_in[(m - 0x0260) / 4] = v; return; }
+    if (m >= 0x0A60 && m < 0x0A80) { cf0[(m - 0x0A60) / 4] = v; return; }
+    if (m >= 0x0A80 && m < 0x0AA0) { cf1[(m - 0x0A80) / 4] = v; return; }
+    if (m >= 0x0AA0 && m < 0x0AC0) { ca_out[(m - 0x0AA0) / 4] = v; return; }
+    if (m >= 0x0AC0 && m < 0x0AE0) { cc_in[(m - 0x0AC0) / 4] = v; return; }
+    if (m >= 0x1E40 && m < 0x1E60) { cc_out[(m - 0x1E40) / 4] = v; return; }
     if (m >= 0x1B00 && m < 0x1C00) { u32 r = ((m - 0x1B00) & 0x3F) / 4; if (r < 9) tex_reg[(m - 0x1B00) / 0x40][r] = v; return; }
     switch (m) {
     case 0x0300: alpha_test = v; break;
+    case 0x030C: depth_test = v; break;
+    case 0x0288: fin0 = v; break;                             /* final combiner: A B C D */
+    case 0x028C: fin1 = v; break;                             /* … E F G, flags */
+    case 0x02A8: fog_col = v; break;
+    case 0x1E20: fin_c[0] = v; break;
+    case 0x1E24: fin_c[1] = v; break;
+    case 0x1E60: comb_ctl = v; comb_seen = 1; break;          /* combiner control: stages, mux, constants */
+    case 0x1E70: shader_prog = v; break;
+    case 0x0354: depth_func = v; break;
+    case 0x035C: depth_write = v; break;
     case 0x0304: blend_on = v; break;
     case 0x033C: alpha_func = v; break;
     case 0x0340: alpha_ref = v; break;

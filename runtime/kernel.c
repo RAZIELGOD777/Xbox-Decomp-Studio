@@ -448,34 +448,38 @@ static u64 k_RtlSprintf(u32 *a) { return (u32)vsprintf((char *)P(a[0]), (const c
 static u64 k_RtlSnprintf(u32 *a) { return (u32)vsnprintf((char *)P(a[0]), a[1], (const char *)P(a[2]), (va_list)(void *)&a[3]); }
 static u64 k_RtlVsprintf(u32 *a) { return (u32)vsprintf((char *)P(a[0]), (const char *)P(a[1]), (va_list)P(a[2])); }
 static u64 k_RtlVsnprintf(u32 *a) { return (u32)vsnprintf((char *)P(a[0]), a[1], (const char *)P(a[2]), (va_list)P(a[3])); }
+/* the game's call chain, following its frame pointers (for logs) */
+static const char *game_calls(u32 *a) {
+    static __thread char bt[400];
+    int n = 0;
+    bt[0] = 0;
+    u32 fp = game_ebp;
+    /* the caller may not keep a frame: start from the first return address above its arguments */
+    for (int i = 1; i < 64; i++) {
+        u32 v = a[i];
+        if (v >= xbe.base + 0x1000 && v < xbe.base + xbe.image_size && U32(A(&a[i]) - 4) > A(&a[i])) {
+            n += snprintf(bt + n, sizeof bt - n, " %08X", v);
+            fp = A(&a[i]) - 4;
+            fp = U32(fp);
+            break;
+        }
+    }
+    for (int k = 0; k < 12 && fp >= 0x10000 && fp < 0xC0000000u && !(fp & 3); k++) {
+        u32 ret = U32(fp + 4);
+        if (ret < xbe.base || ret >= xbe.base + xbe.image_size) break;
+        n += snprintf(bt + n, sizeof bt - n, " %08X", ret);
+        u32 next = U32(fp);
+        if (next <= fp) break;
+        fp = next;
+    }
+    return bt;
+}
 K(DbgBreakPoint) { UNUSED; rt_log("game hit a debug breakpoint"); return 0; }
 K(KeBugCheck) { char d[64]; snprintf(d, sizeof d, "the game stopped the system (bug check 0x%08X)", a[0]); finish("crashed", d); return 0; }
 K(KeBugCheckEx) { return k_KeBugCheck(a); }
 K(HalReturnToFirmware) {
     rt_log("HalReturnToFirmware(%u) called from 0x%08X", a[0], a[-1]);
-    {   /* the game's call chain, following its frame pointers */
-        char bt[400] = ""; int n = 0;
-        u32 fp = game_ebp;
-        /* the caller may not keep a frame: start from the first return address above its arguments */
-        for (int i = 1; i < 64; i++) {
-            u32 v = a[i];
-            if (v >= xbe.base + 0x1000 && v < xbe.base + xbe.image_size && U32(A(&a[i]) - 4) > A(&a[i])) {
-                n += snprintf(bt + n, sizeof bt - n, " %08X", v);
-                fp = A(&a[i]) - 4;
-                fp = U32(fp);
-                break;
-            }
-        }
-        for (int k = 0; k < 12 && fp >= 0x10000 && fp < 0xC0000000u && !(fp & 3); k++) {
-            u32 ret = U32(fp + 4);
-            if (ret < xbe.base || ret >= xbe.base + xbe.image_size) break;
-            n += snprintf(bt + n, sizeof bt - n, " %08X", ret);
-            u32 next = U32(fp);
-            if (next <= fp) break;
-            fp = next;
-        }
-        rt_log("calls:%s", bt);
-    }
+    rt_log("calls:%s", game_calls(a));
     if (a[0] == 2 && launch_page_ptr && U32(launch_page_ptr) != 0xFFFFFFFFu) rt_reboot(P(launch_page_ptr)); char d[80]; snprintf(d, sizeof d, "the game asked to %s", a[0] == 2 ? "reboot" : a[0] == 1 ? "restart" : "return to the dashboard"); finish("exited", d); return 0; }
 K(RtlRaiseException) { char d[96]; snprintf(d, sizeof d, "the game raised exception 0x%08X at 0x%08X", U32(a[0]), U32(a[0] + 12)); finish("crashed", d); return 0; }
 
@@ -1037,7 +1041,7 @@ K(ObMakeTemporaryObject) { UNUSED; return 0; }
 K(NtClose) {
     Handle *h = h_get(a[0]);
     if (!h) return ST_OK;
-    if (h->type == H_FILE) dfile_close(h->host);
+    if (h->type == H_FILE) { if (getenv("XR_TRACE_IO")) rt_log("close: handle %u (%s)", a[0], h->link); dfile_close(h->host); }
     pthread_mutex_lock(&big);
     h->type = H_NONE;
     pthread_mutex_unlock(&big);
@@ -1056,14 +1060,16 @@ static u32 open_file(u32 ph, u32 oa, u32 io, u32 disp, u32 options) {
     int created;
     DFile *f = dfile_open(name, disp, (options & 1) != 0, &st, &created);
     if (!f) { iosb(io, st, 0); return st; }
+    if (options & 0x1000) dfile_set_delete(f, 1);                     /* FILE_DELETE_ON_CLOSE */
     u32 h = h_new(H_FILE, f, 0);
     snprintf(h_get(h)->link, sizeof h_get(h)->link, "%s", name);
-    if (getenv("XR_TRACE_IO")) rt_log("open: %s -> handle %u", name, h);
+    if (getenv("XR_TRACE_IO")) rt_log("open: %s -> handle %u (disposition %u, options %X, access %X)", name, h, disp, options, U32(oa) ? 0 : 0);
     U32(ph) = h;
     iosb(io, ST_OK, created ? 2 : 1);
     return ST_OK;
 }
-K(NtCreateFile) { return open_file(a[0], a[2], a[3], a[7], a[8]); }
+K(NtCreateFile) { if (getenv("XR_TRACE_IO")) rt_log("create: thread %u", cur_thread ? cur_thread->id : 0);
+    if (getenv("XR_TRACE_IO")) rt_log("create: access %X share %X attributes %X allocation %08X (from %08X)", a[1], a[6], a[5], a[4], cur_thread ? cur_thread->call_from : 0); return open_file(a[0], a[2], a[3], a[7], a[8]); }
 /* NtOpenFile(Handle*, Access, ObjectAttributes*, IoStatusBlock*, ShareAccess, OpenOptions) */
 K(NtOpenFile) { return open_file(a[0], a[2], a[3], 1, a[5]); }
 K(IoCreateFile) { return open_file(a[0], a[2], a[3], a[7], a[8]); }
@@ -1093,7 +1099,7 @@ K(NtWriteFile) {
     if (a[7]) memcpy(&off, P(a[7]), 8); else off = file_pos(h);
     i64 n = dfile_write(h->host, P(a[5]), a[6], off);
     { static int tw = -1; if (tw < 0) tw = getenv("XR_TRACE_IO") ? atoi(getenv("XR_TRACE_IO")) : 0;
-      if (tw > 0) { tw--; rt_log("write: handle %u, %u bytes at %lld -> %lld", a[0], a[6], (long long)off, (long long)n); } }
+      if (tw > 0) { tw--; { const u8 *q = (const u8 *)P(a[5]); rt_log("write: handle %u, %u bytes at %lld from %08X (%02X %02X %02X %02X) -> %lld", a[0], a[6], (long long)off, a[5], q[0], q[1], q[2], q[3], (long long)n); } } }
     if (n < 0) { iosb(a[4], ST_ACCESS_DENIED, 0); return ST_ACCESS_DENIED; }
     set_pos(h, off + n);
     iosb(a[4], ST_OK, (u32)n);
@@ -1139,7 +1145,18 @@ K(NtSetInformationFile) {
     if (!h || h->type != H_FILE) return ST_INVALID_HANDLE;
     i64 v;
     memcpy(&v, P(a[2]), 8);
-    if (a[4] == 14) set_pos(h, v);
+    if (getenv("XR_TRACE_IO")) rt_log("set information: handle %u (%s), class %u, %u bytes, value %lld%s%08X", a[0], h->link, a[4], a[3], (long long)v, a[4] == 4 ? ", attributes " : "", a[4] == 4 ? U32(a[2] + 32) : 0);
+    if (a[4] == 13) dfile_set_delete(h->host, *(u8 *)P(a[2]) != 0);       /* disposition: delete when closed */
+    else if (a[4] == 10) {                                                 /* rename */
+        char to[512];
+        astr(a[2] + 8, to, sizeof to);
+        int r = dfile_rename(h->host, to, *(u8 *)P(a[2]) != 0);
+        if (getenv("XR_TRACE_IO")) rt_log("rename: %s -> %s (%d)", h->link, to, r);
+        if (r == -2) { iosb(a[1], ST_NAME_COLLISION, 0); return ST_NAME_COLLISION; }
+        if (r) { iosb(a[1], ST_ACCESS_DENIED, 0); return ST_ACCESS_DENIED; }
+        snprintf(h->link, sizeof h->link, "%s", to);
+    }
+    else if (a[4] == 14) set_pos(h, v);
     else if (a[4] == 20 || a[4] == 19) dfile_set_size(h->host, v);
     iosb(a[1], ST_OK, 0);
     return ST_OK;

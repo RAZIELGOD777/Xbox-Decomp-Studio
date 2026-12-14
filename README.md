@@ -88,17 +88,28 @@ scratch for this project) runs that code directly on your PC instead of emulatin
 - **Port I/O and privileged instructions** (`out`, `wbinvd`, …) are acted out; device registers whose
   bits clear when written with 1 behave that way.
 
-Status (15-second runs): all 8 test games run without crashing and all 8 reach their render loops.
-Forza Motorsport finishes ~1,200 frames a second (no drawing), Close Combat ~1,400, Army Men (after
-its intro movies) ~140, Black (after its movie) ~110, Corvette ~60, Halo ~30, JSRF and 007 ~8.
-Halo, Army Men, 007, Corvette and Close Combat make sound. Next milestones: drawing (NV2A), then the
-effects DSPs.
+- **Drawing (NV2A 3D engine, `runtime/nv2a.c`)**: vertex arrays and immediate vertices, an
+  interpreter for vertex programs (and the fixed-function composite matrix), near-plane clipping,
+  perspective-correct attributes; textures (swizzled, linear, DXT1/3/5, palettized, YUV, 8/16/32-bit)
+  with bilinear filtering; the register combiners (general stages and the final combiner); alpha
+  test, blending, colour mask; a 16/24-bit depth buffer; 16-bit (R5G6B5, X1R5G5B5), 32-bit,
+  swizzled and anti-aliased render targets. Triangles are queued and drawn by up to 8 threads.
+- **Cache drives**: delete-on-close, rename, and FATX-like overwrite (a file overwritten and given a
+  length again keeps its bytes) — JSRF's and Forza's cache copies depend on these.
+
+Status (30-second runs): all 8 test games run without crashing. Halo shows its main menu, Black its
+title screen, 007 its legal screen, Close Combat its title background, JSRF its Smilebit logo, Army
+Men its intro movie and loading screen. Corvette's picture is still white and Forza stops at a
+"problem with the disc" message. Halo, Army Men, 007, Corvette and Close Combat make sound. Next:
+Corvette and Forza, then the effects DSPs.
 
 Debugging aids (environment variables for `runtime/`): `XR_PROBE=addr,…` logs registers each time the
 game reaches an address (`XR_PROBE_SKIP=n` skips the first n), `XR_TRACE_IO=n` logs file opens, reads
 and writes, `XR_FIFO_TRACE=n` logs command-buffer jumps, `XR_TRACE_METHODS=n` logs GPU methods, `XR_TRACE_APU=n`
 logs audio processor commands, `XR_AUDIO=0` turns sound off, `XR_VOLUME=0…1` sets its volume,
-`XR_WAV=file.wav` records it, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
+`XR_WAV=file.wav` records it, `XR_NO_DRAW=1` skips drawing, `XR_RASTER_THREADS=n` sets the drawing
+threads, `XR_TRACE_VERTS=n` logs vertices, `XR_DUMP_VP=n` dumps vertex programs, `XR_TRACE_TEX=1` and
+`XR_TRACE_COMB=1` log textures and combiner setups, `XR_TRACE_FLIPS=1` logs frames, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
 memory at the end (`addr:off` follows a pointer), `XR_PROBE_STR=1` shows the text probe registers point
 to, and the end of every run lists each thread with the kernel call it is in.
 

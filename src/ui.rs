@@ -1296,8 +1296,8 @@ impl App {
                         ui.label(bold(format!("Running {} on the native runtime…", g.info.title), 17.0).color(TEXT));
                         if ui.small_button("Stop").clicked() { self.play_cancel.store(true, Ordering::Relaxed); }
                     });
-                    ui.label(RichText::new(format!("It stops by itself after {} s and reports how far it got. (Triangles are not drawn \
-                        yet: you see screen clears, and movies.)", self.play_secs)).color(TEXT_DIM));
+                    ui.label(RichText::new(format!("It stops by itself after {} s and reports how far it got. (Drawing is new: menus \
+                        and title screens show; some effects and 3D scenes may look wrong.)", self.play_secs)).color(TEXT_DIM));
                     if let Some((_, Some(t), _)) = &self.play_live {
                         ui.add_space(8.0);
                         let w = ui.available_width().min(960.0);

@@ -17,6 +17,8 @@ struct DFile {
     int iso;           /* 1: a file inside the iso */
     i64 start, size;   /* iso: where the file is */
     int dir, raw;
+    int del;           /* deleted when closed */
+    int trunc;         /* opened to be overwritten: emptied at its first use, unless that sets its length */
     char host[512];    /* host path (folders) */
     /* directory listing */
     DIR *dh;
@@ -275,7 +277,9 @@ DFile *dfile_open(const char *xpath, u32 disp, int want_dir, u32 *status, int *c
         f->dir = 1;
     } else {
         int flags = drive == 'D' ? O_RDONLY : O_RDWR | O_CREAT;
-        if (drive != 'D' && (disp == 0 || disp == 4 || disp == 5)) flags |= O_TRUNC;
+        /* overwriting: like FATX, which hands the freed clusters back when the file grows again without
+         * clearing them, a length set straight after keeps the old bytes (Forza rewrites its cache files so) */
+        if (drive != 'D' && exists && (disp == 0 || disp == 4 || disp == 5)) f->trunc = 1;
         f->fd = open(host, flags, 0644);
         if (f->fd < 0) { note_file(xpath, 0); free(f); *status = ST_ACCESS_DENIED; return NULL; }
         if (!exists) *created = 1;
@@ -286,8 +290,10 @@ DFile *dfile_open(const char *xpath, u32 disp, int want_dir, u32 *status, int *c
     return f;
 }
 
+static void settle(DFile *f) { if (f->trunc) { f->trunc = 0; if (f->fd >= 0 && ftruncate(f->fd, 0)) { } } }
 i64 dfile_read(DFile *f, void *buf, u32 len, i64 off) {
     if (f->dir) return -1;
+    settle(f);
     if (f->iso) {
         if (off >= f->size) return 0;
         if (off + len > f->size) len = (u32)(f->size - off);
@@ -299,6 +305,7 @@ i64 dfile_read(DFile *f, void *buf, u32 len, i64 off) {
 i64 dfile_write(DFile *f, const void *buf, u32 len, i64 off) {
     if (f->raw) return len;
     if (f->iso || f->dir || f->fd < 0) return -1;
+    settle(f);
     return pwrite(f->fd, buf, len, off);
 }
 
@@ -306,18 +313,38 @@ i64 dfile_size(DFile *f) {
     if (f->iso) return f->size;
     if (f->dir) return 0;
     if (f->raw) return 8ll << 30;
+    if (f->trunc) return 0;
     struct stat st;
     return fstat(f->fd, &st) ? 0 : st.st_size;
 }
 
 int dfile_is_dir(DFile *f) { return f->dir; }
-int dfile_set_size(DFile *f, i64 size) { return f->iso || f->fd < 0 ? -1 : ftruncate(f->fd, size); }
+int dfile_set_size(DFile *f, i64 size) { if (f->iso || f->fd < 0) return -1; f->trunc = 0; return ftruncate(f->fd, size); }
 
 void dfile_close(DFile *f) {
     if (!f) return;
+    settle(f);
     if (f->fd >= 0) close(f->fd);
     if (f->dh) closedir(f->dh);
+    if (f->del && !f->iso && !f->raw && f->host[0]) { if (f->dir) rmdir(f->host); else unlink(f->host); }
     free(f);
+}
+/* delete when closed (FileDispositionInformation, FILE_DELETE_ON_CLOSE); the disc is never changed */
+int dfile_set_delete(DFile *f, int on) {
+    if (f->iso || f->raw || !f->host[0] || (disc_folder[0] && !strncmp(f->host, disc_folder, strlen(disc_folder)))) return -1;
+    f->del = on;
+    return 0;
+}
+/* rename to another Xbox path on a writable drive */
+int dfile_rename(DFile *f, const char *xpath, int replace) {
+    char drive = 0, rest[512], host[1024];
+    if (f->iso || f->raw || !f->host[0] || !translate(xpath, &drive, rest, sizeof rest) || drive == 'D' || drive == '@' || drive == 'R') return -1;
+    int r = host_resolve(drive_dir(drive), rest, host, sizeof host, 1);
+    if (!r) return -1;
+    if (r == 1 && !replace) return -2;
+    if (rename(f->host, host)) return -1;
+    snprintf(f->host, sizeof f->host, "%s", host);
+    return 0;
 }
 
 static int match(const char *pat, const char *s) {

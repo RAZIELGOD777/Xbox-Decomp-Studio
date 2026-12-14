@@ -67,12 +67,27 @@ static u32 dma_base(u32 handle) {
 }
 
 /* ---- render target and clears (kelvin) */
-static u32 surf_clip_h, surf_clip_v, surf_format, surf_pitch, surf_color_off, clear_color, clear_h, clear_v;
+static u32 surf_clip_h, surf_clip_v, surf_format, surf_pitch, surf_color_off, surf_zeta_off, clear_color, clear_h, clear_v, clear_z;
 static volatile u32 clears;
-static u32 done_fb, done_pitch, done_bpp, done_w, done_h;   /* the last finished frame */
+static u32 done_fb, done_pitch, done_bpp, done_w, done_h, done_ax = 1, done_ay = 1, done_555;   /* the last finished frame */
+static int surf_555(void) { u32 f = surf_format & 0xF; return f == 1 || f == 2; }
 static int surf_bpp(void) { u32 f = surf_format & 0xF; return (f >= 1 && f <= 3) ? 2 : (f == 9 ? 1 : (f == 0xA ? 2 : 4)); }
 static void clear_surface(u32 flags) {
     nv2a_flush();                                      /* triangles queued before it are drawn first */
+    if (flags & 3) {                                   /* depth (bit 0) and stencil (bit 1) */
+        Target t;
+        gpu_target(&t);
+        u32 aa = (surf_format >> 12) & 0xF, ax = aa ? 2 : 1, ay = aa == 2 ? 2 : 1;
+        u32 x1 = (clear_h & 0xFFFF) * ax, x2 = ((clear_h >> 16) + 1) * ax - 1, y1 = (clear_v & 0xFFFF) * ay, y2 = ((clear_v >> 16) + 1) * ay - 1;
+        if (t.zbase && x2 >= x1 && y2 >= y1 && x2 < 4096 && y2 < 4096) {
+            u32 mask = t.zfmt == 2 ? ((flags & 1 ? 0xFFFFFF00u : 0) | (flags & 2 ? 0xFFu : 0)) : 0xFFFF;
+            for (u32 y = y1; y <= y2; y++) {
+                u8 *row = (u8 *)ram(t.zbase + y * t.zpitch);
+                if (t.zfmt == 2) for (u32 x = x1; x <= x2; x++) ((u32 *)row)[x] = (((u32 *)row)[x] & ~mask) | (clear_z & mask);
+                else if (flags & 1) for (u32 x = x1; x <= x2; x++) ((u16 *)row)[x] = (u16)clear_z;
+            }
+        }
+    }
     if (!(flags & 0xF0)) return;                       /* depth/stencil only */
     { static u32 seen[8]; static int ns; int k; for (k = 0; k < ns && seen[k] != clear_color; k++) ;
       if (k == ns && ns < 8) { seen[ns++] = clear_color; rt_log("gpu: clear to colour %08X (flags %02X, %ux%u, format %X)", clear_color, flags, (clear_h >> 16) + 1, (clear_v >> 16) + 1, surf_format); } }
@@ -80,7 +95,8 @@ static void clear_surface(u32 flags) {
     u32 pitch = surf_pitch & 0xFFFF;
     if (!pitch) return;
     u32 base = dma_base(ctx_dma[(0x194 - 0x180) / 4]) + surf_color_off;
-    u32 x1 = clear_h & 0xFFFF, x2 = clear_h >> 16, y1 = clear_v & 0xFFFF, y2 = clear_v >> 16;
+    u32 aa = (surf_format >> 12) & 0xF, ax = aa ? 2 : 1, ay = aa == 2 ? 2 : 1;
+    u32 x1 = (clear_h & 0xFFFF) * ax, x2 = ((clear_h >> 16) + 1) * ax - 1, y1 = (clear_v & 0xFFFF) * ay, y2 = ((clear_v >> 16) + 1) * ay - 1;
     if (x2 < x1 || y2 < y1 || x2 > 4096 || y2 > 4096) return;
     int bpp = surf_bpp();
     u32 mask = (flags & 0x10 ? 0x00FF0000u : 0) | (flags & 0x20 ? 0x0000FF00u : 0) | (flags & 0x40 ? 0x000000FFu : 0) | (flags & 0x80 ? 0xFF000000u : 0);
@@ -90,9 +106,12 @@ static void clear_surface(u32 flags) {
             u32 *px = (u32 *)row;
             for (u32 x = x1; x <= x2; x++) px[x] = (px[x] & ~mask) | (clear_color & mask);
         } else if (bpp == 2) {
-            u16 c = (u16)(((clear_color >> 8) & 0xF800) | ((clear_color >> 5) & 0x07E0) | ((clear_color >> 3) & 0x001F));
+            /* 16-bit surfaces: the clear value is already a pixel of the surface's format */
+            u16 c = (u16)clear_color, m16 = surf_555()
+                ? (u16)((flags & 0x10 ? 0x7C00 : 0) | (flags & 0x20 ? 0x03E0 : 0) | (flags & 0x40 ? 0x001F : 0) | (flags & 0x80 ? 0x8000 : 0))
+                : (u16)((flags & 0x10 ? 0xF800 : 0) | (flags & 0x20 ? 0x07E0 : 0) | (flags & 0x40 ? 0x001F : 0));
             u16 *px = (u16 *)row;
-            for (u32 x = x1; x <= x2; x++) px[x] = c;
+            for (u32 x = x1; x <= x2; x++) px[x] = (u16)((px[x] & ~m16) | (c & m16));
         }
     }
     clears++;
@@ -128,9 +147,19 @@ void gpu_target(Target *t) {
     t->base = (surf_pitch & 0xFFFF) ? dma_base(ctx_dma[(0x194 - 0x180) / 4]) + surf_color_off : 0;
     t->pitch = surf_pitch & 0xFFFF;
     t->bpp = (u32)surf_bpp();
-    t->x0 = surf_clip_h & 0xFFFF; t->w = surf_clip_h >> 16;
-    t->y0 = surf_clip_v & 0xFFFF; t->h = surf_clip_v >> 16;
+    t->r555 = (u32)surf_555();
+    /* anti-aliased surfaces are bigger than the clip says: 2 samples across, or 2 × 2 */
+    u32 aa = (surf_format >> 12) & 0xF, ax = aa ? 2 : 1, ay = aa == 2 ? 2 : 1;
+    t->ax = ax; t->ay = ay;
+    t->x0 = (surf_clip_h & 0xFFFF) * ax; t->w = (surf_clip_h >> 16) * ax;
+    t->y0 = (surf_clip_v & 0xFFFF) * ay; t->h = (surf_clip_v >> 16) * ay;
     t->swizzled = ((surf_format >> 8) & 0xF) == 2;
+    t->sw = 1u << ((surf_format >> 16) & 0xFF & 15);
+    t->sh = 1u << ((surf_format >> 24) & 15);
+    t->zfmt = (surf_format >> 4) & 0xF;
+    t->zpitch = surf_pitch >> 16;
+    t->zbase = (t->zfmt && t->zpitch && !t->swizzled) ? dma_base(ctx_dma[(0x198 - 0x180) / 4]) + surf_zeta_off : 0;
+    if (t->zfmt > 2) t->zbase = 0;
 }
 static u32 subch_class[8];
 static void method(int sc, u32 m, u32 v) {
@@ -182,6 +211,10 @@ static void method(int sc, u32 m, u32 v) {
             done_fb = dma_base(ctx_dma[(0x194 - 0x180) / 4]) + surf_color_off;
             done_pitch = surf_pitch & 0xFFFF;
             done_bpp = surf_bpp();
+            done_555 = (u32)surf_555();
+            u32 aa = (surf_format >> 12) & 0xF;
+            done_ax = aa ? 2 : 1;
+            done_ay = aa == 2 ? 2 : 1;
             done_w = surf_clip_h >> 16;
             done_h = surf_clip_v >> 16;
         }
@@ -191,6 +224,8 @@ static void method(int sc, u32 m, u32 v) {
     case 0x0208: surf_format = v; break;
     case 0x020C: surf_pitch = v; break;
     case 0x0210: surf_color_off = v; break;
+    case 0x0214: surf_zeta_off = v; break;
+    case 0x1D8C: clear_z = v; break;
     case 0x1D90: clear_color = v; break;
     case 0x1D98: clear_h = v; break;
     case 0x1D9C: clear_v = v; break;
@@ -361,8 +396,10 @@ static void overlay(u32 w, u32 h) {
 static int picture(u32 *pw, u32 *ph) {
     u32 start, pitch, w, h;
     int bpp;
+    u32 ax = 1, ay = 1;
+    int is555 = 0;
     if (done_fb && done_w && done_h && done_w <= 1920 && done_h <= 1080) {
-        start = done_fb; pitch = done_pitch; bpp = (int)done_bpp; w = done_w; h = done_h;
+        start = done_fb; pitch = done_pitch; bpp = (int)done_bpp; w = done_w; h = done_h; ax = done_ax; ay = done_ay; is555 = (int)done_555;
     } else {
         start = REG(0x600800) ? REG(0x600800) : disp_fb;
         pitch = disp_pitch ? disp_pitch : 640 * 4;
@@ -371,6 +408,20 @@ static int picture(u32 *pw, u32 *ph) {
         bpp = pitch / w >= 4 ? 4 : 2;
         h = w == 1920 ? 1080 : w == 1280 ? 720 : 480;
     }
+    if ((ax > 1 || ay > 1) && bpp == 4) {               /* anti-aliased: the samples of each pixel averaged */
+        for (u32 y = 0; y < h; y++)
+            for (u32 x = 0; x < w; x++) {
+                u32 acc[3] = {0, 0, 0};
+                for (u32 j = 0; j < ay; j++) {
+                    const u8 *p = (const u8 *)ram(start + (y * ay + j) * pitch) + x * ax * 4;
+                    for (u32 i = 0; i < ax; i++) { acc[0] += p[i * 4 + 2]; acc[1] += p[i * 4 + 1]; acc[2] += p[i * 4]; }
+                }
+                for (int k = 0; k < 3; k++) pic[(y * w + x) * 3 + k] = (u8)(acc[k] / (ax * ay));
+            }
+        if (ov_taken && vblanks - ov_vblank < 15) overlay(w, h);
+        *pw = w; *ph = h;
+        return 1;
+    }
     for (u32 y = 0; y < h; y++) {
         const u8 *row = (const u8 *)ram(start + y * pitch);
         u8 *line = pic + y * w * 3;
@@ -378,7 +429,8 @@ static int picture(u32 *pw, u32 *ph) {
             if (bpp == 4) { line[x * 3] = row[x * 4 + 2]; line[x * 3 + 1] = row[x * 4 + 1]; line[x * 3 + 2] = row[x * 4]; }
             else {
                 u16 c = ((const u16 *)row)[x];
-                line[x * 3] = (u8)((c >> 11) << 3); line[x * 3 + 1] = (u8)(((c >> 5) & 63) << 2); line[x * 3 + 2] = (u8)((c & 31) << 3);
+                if (is555) { line[x * 3] = (u8)(((c >> 10) & 31) << 3); line[x * 3 + 1] = (u8)(((c >> 5) & 31) << 3); line[x * 3 + 2] = (u8)((c & 31) << 3); }
+                else { line[x * 3] = (u8)((c >> 11) << 3); line[x * 3 + 1] = (u8)(((c >> 5) & 63) << 2); line[x * 3 + 2] = (u8)((c & 31) << 3); }
             }
         }
     }

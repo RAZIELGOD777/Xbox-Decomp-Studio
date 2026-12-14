@@ -653,6 +653,22 @@ void thread_setup_current(KThreadInfo *t, u32 stack_top, u32 stack_size) {
     t->id = atomic_fetch_add(&next_tid, 1);
     *(u32 *)(t->kthread + 0x2C) = t->id;
     t->kthread[0] = 6;                                       /* a thread object: signaled when it ends */
+    {   /* the one process every thread belongs to (KTHREAD ApcState: list heads at 0x34, Process at 0x44);
+         * XAPI keeps the process's time slice there (XSetProcessQuantumLength) */
+        static u8 *proc;
+        if (!proc) {
+            proc = guest_alloc(0x40, 16, 0);
+            memset(proc, 0, 0x40);
+            u32 pa = (u32)(uintptr_t)proc;
+            *(u32 *)(proc + 0x00) = pa; *(u32 *)(proc + 0x04) = pa;               /* ReadyListHead */
+            *(u32 *)(proc + 0x08) = pa + 8; *(u32 *)(proc + 0x0C) = pa + 8;       /* ThreadListHead */
+            *(u32 *)(proc + 0x14) = 60;                                           /* ThreadQuantum */
+            proc[0x18] = 8;                                                       /* BasePriority */
+        }
+        u32 k = (u32)(uintptr_t)t->kthread;
+        for (int i = 0; i < 2; i++) { *(u32 *)(t->kthread + 0x34 + 8 * i) = k + 0x34 + 8 * i; *(u32 *)(t->kthread + 0x38 + 8 * i) = k + 0x34 + 8 * i; }
+        *(u32 *)(t->kthread + 0x44) = (u32)(uintptr_t)proc;
+    }
     /* an LDT segment for this thread's processor block, loaded into fs */
     t->ldt_entry = atomic_fetch_add(&next_ldt, 1);
     struct user_desc d = {0};

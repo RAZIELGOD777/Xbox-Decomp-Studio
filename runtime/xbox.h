@@ -89,7 +89,13 @@ u32 gpu_stat(int which);           /* 0 frames, 1 vblanks, 2 clears */
 void gpu_display_mode(u32 fb, u32 pitch, u32 format);
 void gpu_save_frame(void);
 /* the render target the 3D engine draws into: its memory, pitch, bytes per pixel, clip rectangle */
-typedef struct { u32 base, pitch, bpp, x0, y0, w, h, swizzled; } Target;
+typedef struct {
+    u32 base, pitch, bpp, x0, y0, w, h, swizzled;
+    u32 sw, sh;                     /* swizzled: the surface's size */
+    u32 zbase, zpitch, zfmt;        /* the depth buffer: 0 none, 1 16-bit, 2 24-bit depth + 8-bit stencil */
+    u32 ax, ay;                     /* anti-aliasing: samples across and down a pixel */
+    u32 r555;                       /* 16-bit: X1R5G5B5 (else R5G6B5) */
+} Target;
 void gpu_target(Target *t);
 u32 gpu_dma_base(u32 method);       /* the base of the DMA object set with SET_CONTEXT_DMA_* (0x180…) */
 /* memory the GPU and audio processor address: physical memory (64 MB, the top bits are tags such as
@@ -147,5 +153,7 @@ i64 dfile_size(DFile *f);
 int dfile_is_dir(DFile *f);
 int dfile_set_size(DFile *f, i64 size);
 void dfile_close(DFile *f);
+int dfile_set_delete(DFile *f, int on);
+int dfile_rename(DFile *f, const char *xpath, int replace);
 int dfile_next_entry(DFile *dir, const char *pattern, char *name, int namesz, i64 *size, int *is_dir);
 void disc_symlink(const char *link, const char *target);

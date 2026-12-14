@@ -13,6 +13,8 @@ pub struct Settings {
     /// Ghidra: seconds per function before the decompiler gives up on it
     pub timeout_sec: u32,
     pub java_max_memory: String,
+    /// Play: sound volume in percent (0 = silent)
+    pub play_volume: u32,
 }
 
 impl Default for Settings {
@@ -26,6 +28,7 @@ impl Default for Settings {
             projects_dir: home.join("XboxProjects").to_string_lossy().into_owned(),
             timeout_sec: 30,
             java_max_memory: "4G".into(),
+            play_volume: 80,
         }
     }
 }

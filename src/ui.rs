@@ -1013,6 +1013,12 @@ impl App {
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
+                ui.label(bold("Play volume", 15.0).color(TEXT));
+                changed |= ui.add(egui::Slider::new(&mut self.s.play_volume, 0..=100).suffix(" %")).changed();
+                ui.label(RichText::new("Sound while a game plays (0: silent)").size(12.0).color(TEXT_DIM));
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
                 if ui.add(ghost_button("Find Ghidra")).clicked() {
                     if let Some(g) = config::detect_ghidra() { self.s.ghidra_dir = g; changed = true; }
                 }
@@ -1232,6 +1238,7 @@ impl App {
         let dir = g.project_dir(&self.s.projects_dir);
         let project = Project::exported(&dir).then_some(dir);
         let secs = self.play_secs;
+        let volume = self.s.play_volume;
         let (tx, rx) = channel();
         self.play_rx = Some(rx);
         self.play_for = Some(g.path.clone());
@@ -1240,7 +1247,7 @@ impl App {
         let cancel = self.play_cancel.clone();
         self.log.push(format!("── Play {} ({} s) ──", g.info.title, secs));
         std::thread::spawn(move || {
-            let r = crate::play::play(&g.path, &xbe, g.info.title_id, secs, project.as_deref(), cancel, |_| {});
+            let r = crate::play::play(&g.path, &xbe, g.info.title_id, secs, project.as_deref(), volume, cancel, |_| {});
             let _ = tx.send(r);
         });
     }

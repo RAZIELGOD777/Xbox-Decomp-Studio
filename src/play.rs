@@ -154,7 +154,8 @@ fn name_hot(hot: &mut [Hot], project: Option<&Path>) {
 
 /// Run `game` (folder, .iso or .xbe) for `seconds`. `xbe` is the game's default.xbe; `title_id` names
 /// its save folder; `project` (if decompiled) names the hot spots.
-pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Option<&Path>,
+/// `volume`: sound volume in percent (0: silent).
+pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Option<&Path>, volume: u32,
             cancel: Arc<AtomicBool>, mut log: impl FnMut(String)) -> Result<PlayReport, String> {
     let bin = runtime_binary(&mut log)?;
     let run = data_dir().join("play").join(format!("{title_id:08X}"));
@@ -177,6 +178,8 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
         .arg("--log").arg(&logf)
         .arg("--saves").arg(&saves)
         .arg("--frame").arg(&framef)
+        .env("XR_VOLUME", format!("{:.2}", volume.min(100) as f32 / 100.0))
+        .env("XR_AUDIO", if volume == 0 { "0" } else { "1" })
         .stdout(Stdio::null()).stderr(Stdio::null())
         .spawn().map_err(|e| format!("could not start the runtime: {e}"))?;
     // the runtime stops itself at the time limit; this is the backstop, and Cancel

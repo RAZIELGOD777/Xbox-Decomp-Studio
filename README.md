@@ -76,7 +76,13 @@ scratch for this project) runs that code directly on your PC instead of emulatin
   so DirectSound starts. The voice processor's commands are decoded into per-voice records as on the
   hardware; stream voices play through their scatter lists in real time and notify the driver as each
   list finishes (movies pace themselves on this), and voices that stop report "idle" through the front
-  end's trap. No sound comes out yet: the samples are not mixed.
+  end's trap.
+- **Sound**: every voice is mixed at 48 kHz at its own pitch and volumes: 8/16/24/32-bit PCM and Xbox
+  ADPCM, mono or stereo, from stream segments or from buffers (through the scatter-gather table),
+  looping or playing to the end. The speaker mix bins (front, centre, back) go to stereo and play through
+  the desktop's sound server (`pw-cat`, `pacat` or `aplay`). The effects DSPs (reverb and the like) are
+  not emulated yet. Halo's menu music, Army Men's movie sound, and 007, Corvette and Close Combat's
+  sounds play. Settings → Play volume sets the volume (0: silent).
 - **Video overlay**: movie frames queued on the overlay are taken at vertical blank, and the TV field
   (odd/even) is reported, which movie players wait on.
 - **Port I/O and privileged instructions** (`out`, `wbinvd`, …) are acted out; device registers whose
@@ -85,12 +91,14 @@ scratch for this project) runs that code directly on your PC instead of emulatin
 Status (15-second runs): all 8 test games run without crashing and all 8 reach their render loops.
 Forza Motorsport finishes ~1,200 frames a second (no drawing), Close Combat ~1,400, Army Men (after
 its intro movies) ~140, Black (after its movie) ~110, Corvette ~60, Halo ~30, JSRF and 007 ~8.
-Next milestones: mixing the voices into real sound, then drawing (NV2A).
+Halo, Army Men, 007, Corvette and Close Combat make sound. Next milestones: drawing (NV2A), then the
+effects DSPs.
 
 Debugging aids (environment variables for `runtime/`): `XR_PROBE=addr,…` logs registers each time the
 game reaches an address (`XR_PROBE_SKIP=n` skips the first n), `XR_TRACE_IO=n` logs file opens, reads
 and writes, `XR_FIFO_TRACE=n` logs command-buffer jumps, `XR_TRACE_METHODS=n` logs GPU methods, `XR_TRACE_APU=n`
-logs audio processor commands, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
+logs audio processor commands, `XR_AUDIO=0` turns sound off, `XR_VOLUME=0…1` sets its volume,
+`XR_WAV=file.wav` records it, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
 memory at the end (`addr:off` follows a pointer), `XR_PROBE_STR=1` shows the text probe registers point
 to, and the end of every run lists each thread with the kernel call it is in.
 

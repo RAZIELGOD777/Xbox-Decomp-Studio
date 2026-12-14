@@ -9,7 +9,11 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
 
+typedef int16_t i16;
+typedef int8_t i8;
 volatile u32 *apu;              /* our untrapped view of the registers */
 #define AREG(o) apu[(o) / 4]
 static inline volatile u32 *ram(u32 phys) { return (volatile u32 *)(uintptr_t)(0x80000000u + (phys & 0x03FFFFFFu)); }
@@ -124,7 +128,7 @@ static void vp_method(u32 m, u32 v) {
     }
 }
 
-/* 2 to the power x, for pitches (no maths library needed) */
+/* 2 to the power x, for pitches and volumes (no maths library needed) */
 static double pow2(double x) {
     int i = (int)x;
     if (x < i) i--;
@@ -135,31 +139,248 @@ static double pow2(double x) {
     return sum;
 }
 
-/* play every stream voice forward by dt seconds */
-static void vp_run(double dt) {
+/* ---- reading samples. The voice format (record +0x04): bits 30-31 container (0 8-bit, 1 16-bit,
+ * 2 ADPCM, 3 32-bit), 28-29 sample size (0 unsigned 8, 1 signed 16, 2 signed 24, 3 signed 32), 27
+ * stereo, 25 loop, 24 stream. Streams read from their segments' physical addresses; buffer voices
+ * from the voice processor's buffer space, mapped to memory page by page by the scatter-gather table.
+ * ADPCM is the IMA kind in blocks of 36 bytes per channel (a 4-byte header: first sample and step
+ * index, then 4-byte groups of 8 samples, channels taking turns), 64 samples a block. */
+static u8 rd8(int buffer_space, u32 a) {
+    if (buffer_space) {
+        u32 page = sge[(a >> 12) & 0xFFFF];
+        if (!page) return 0;
+        a = page + (a & 0xFFF);
+    }
+    return *((volatile u8 *)ram(a & ~3u) + (a & 3));
+}
+static const i16 ima_step[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88,
+    97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+    724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660,
+    4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+    18500, 20350, 22385, 24623, 27086, 29794, 32767};
+static const i8 ima_index[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
+typedef struct { u32 key; int valid; i16 s[64][2]; } AdpcmCache;
+static AdpcmCache acache[256];
+static void adpcm_block(AdpcmCache *c, int bs, u32 a, int ch) {
+    for (int k = 0; k < ch; k++) {
+        int pred = (i16)(rd8(bs, a + k * 4) | rd8(bs, a + k * 4 + 1) << 8), idx = rd8(bs, a + k * 4 + 2);
+        if (idx > 88) idx = 88;
+        c->s[0][k] = (i16)pred;
+        int n = 1;
+        for (int g = 0; g < 8 && n < 64; g++)
+            for (int b = 0; b < 4 && n < 64; b++) {
+                u8 byte = rd8(bs, a + ch * 4 + (g * ch + k) * 4 + b);
+                for (int h = 0; h < 2 && n < 64; h++) {
+                    int nib = h ? byte >> 4 : byte & 15, step = ima_step[idx], d = step >> 3;
+                    if (nib & 1) d += step >> 2;
+                    if (nib & 2) d += step >> 1;
+                    if (nib & 4) d += step;
+                    pred += (nib & 8) ? -d : d;
+                    if (pred > 32767) pred = 32767;
+                    if (pred < -32768) pred = -32768;
+                    idx += ima_index[nib & 7];
+                    if (idx < 0) idx = 0;
+                    if (idx > 88) idx = 88;
+                    c->s[n++][k] = (i16)pred;
+                }
+            }
+    }
+    if (ch == 1) for (int i = 0; i < 64; i++) c->s[i][1] = c->s[i][0];
+}
+/* sample number i of the data at a (in buffer space or physical memory): left and right */
+static void fetch(u32 h, u32 fmt, int bs, u32 a, u32 i, int *l, int *r) {
+    int ch = (fmt >> 27) & 1 ? 2 : 1, cont = fmt >> 30, size = (fmt >> 28) & 3;
+    if (cont == 2) {
+        u32 blk = a + (i / 64) * 36 * ch;
+        AdpcmCache *c = &acache[h];
+        if (!c->valid || c->key != blk) { adpcm_block(c, bs, blk, ch); c->key = blk; c->valid = 1; }
+        *l = c->s[i % 64][0]; *r = c->s[i % 64][1];
+        return;
+    }
+    int w = cont == 0 ? 1 : cont == 1 ? 2 : 4;
+    int v[2];
+    for (int k = 0; k < ch; k++) {
+        u32 p = a + (i * ch + k) * w;
+        if (w == 1) v[k] = size == 0 ? (rd8(bs, p) - 128) << 8 : (i8)rd8(bs, p) << 8;
+        else if (w == 2) v[k] = (i16)(rd8(bs, p) | rd8(bs, p + 1) << 8);
+        else v[k] = (int32_t)(rd8(bs, p) | rd8(bs, p + 1) << 8 | rd8(bs, p + 2) << 16 | (u32)rd8(bs, p + 3) << 24) >> 16;
+    }
+    *l = v[0]; *r = ch == 2 ? v[1] : v[0];
+}
+
+/* ---- volumes. Each voice feeds up to 8 mix bins (record +0x00 bins 0-5, 5 bits each, +0x04 bins 6
+ * and 7) with an attenuation each (12 bits, 1/64 dB steps; 0xFFF is silence) packed in +0x60/64/68.
+ * Bins 0-5 are the speakers (front left, front right, centre, low frequency, back left, back right);
+ * the rest feed the effects processor, which is not emulated. Stereo voices send the left channel to
+ * the even slots and the right to the odd ones. */
+static float atten[4096];
+static void voice_gains(volatile u32 *r, float g[4]) {        /* left->L, left->R, right->L, right->R */
+    u32 vb = r[0], fmt = r[1], va = r[0x60 / 4], vbv = r[0x64 / 4], vc = r[0x68 / 4];
+    u32 bin[8] = {vb & 31, (vb >> 5) & 31, (vb >> 10) & 31, (vb >> 16) & 31, (vb >> 21) & 31, (vb >> 26) & 31, fmt & 31, (fmt >> 5) & 31};
+    u32 vol[8] = {(va >> 4) & 0xFFF, va >> 20, (vbv >> 4) & 0xFFF, vbv >> 20, (vc >> 4) & 0xFFF, vc >> 20,
+                  (va & 15) | (vbv & 15) << 4 | (vc & 15) << 8, ((va >> 16) & 15) | ((vbv >> 16) & 15) << 4 | ((vc >> 16) & 15) << 8};
+    int stereo = (fmt >> 27) & 1;
+    g[0] = g[1] = g[2] = g[3] = 0;
+    for (int k = 0; k < 8; k++) {
+        float a = atten[vol[k]], gl, gr;
+        switch (bin[k]) {
+        case 0: case 4: gl = a; gr = 0; break;
+        case 1: case 5: gl = 0; gr = a; break;
+        case 2: gl = gr = a * 0.7071f; break;
+        default: continue;                                  /* LFE and effects sends */
+        }
+        int from = stereo ? (k & 1) : -1;                   /* -1: both channels (mono) */
+        if (from != 1) { g[0] += gl; g[1] += gr; }
+        if (from != 0 && stereo) { g[2] += gl; g[3] += gr; }
+    }
+    if (!stereo) { g[2] = g[0]; g[3] = g[1]; g[0] *= 0.5f; g[1] *= 0.5f; g[2] *= 0.5f; g[3] *= 0.5f; }
+}
+
+/* ---- mixing: every voice plays on by n output frames (48 kHz) at its own pitch, into out (stereo) */
+static float mixbuf[2 * 4800];
+static float master = 1.0f;                     /* XR_VOLUME=0…1 */
+static u32 voices_heard;
+static void stream_advance(u32 h, Voice *vc) {
+    vc->pos++; vc->list_pos++;
+    Segment *s = &segs[(vc->first[vc->cur] + vc->seg) % (sizeof segs / sizeof segs[0])];
+    if (vc->pos < (s->len ? s->len : 1)) return;
+    vc->pos = 0;
+    if (++vc->seg < vc->count[vc->cur]) return;
+    list_done(h, vc->cur);                                  /* the list has played: on to the other */
+    vc->count[vc->cur] = 0;
+    vc->seg = 0; vc->list_pos = 0;
+    vc->cur ^= 1;
+}
+static void mix(u32 n, i16 *out) {
+    if (n > 4800) n = 4800;
+    memset(mixbuf, 0, n * 2 * sizeof(float));
+    u32 heard = 0;
     for (u32 h = 0; h < 256; h++) {
         Voice *vc = &voices[h];
-        if (!vc->on || vc->paused || !vc->count[vc->cur] || !voice_is_stream(h)) continue;
-        volatile u32 *r = voice_rec(h);
-        int16_t pitch = (int16_t)(r[0x7C / 4] >> 16);
-        double rate = 48000.0 * pow2(pitch / 4096.0);
-        vc->frac += rate * dt;
-        u32 n = (u32)vc->frac;
-        vc->frac -= n;
-        while (n && vc->count[vc->cur]) {
-            Segment *s = &segs[(vc->first[vc->cur] + vc->seg) % (sizeof segs / sizeof segs[0])];
-            u32 len = s->len ? s->len : 1, left = len - vc->pos < n ? len - vc->pos : n;
-            vc->pos += left; vc->list_pos += left; n -= left;
-            if (vc->pos < len) break;
-            vc->pos = 0;
-            if (++vc->seg < vc->count[vc->cur]) continue;
-            /* the list has played: notify, and go on to the other one */
-            list_done(h, vc->cur);
-            vc->count[vc->cur] = 0;
-            vc->seg = 0; vc->list_pos = 0;
-            vc->cur ^= 1;
+        volatile u32 *r;
+        if (!vc->on || vc->paused || !(r = voice_rec(h))) continue;
+        u32 fmt = r[1];
+        int stream = (fmt >> 24) & 1;
+        if (stream && !vc->count[vc->cur]) continue;
+        double step = pow2((int16_t)(r[0x7C / 4] >> 16) / 4096.0);
+        float g[4];
+        voice_gains(r, g);
+        int audible = g[0] + g[1] + g[2] + g[3] > 0.0001f;
+        heard += audible;
+        u32 cbo = r[0x58 / 4] & 0xFFFFFF, lbo = r[0x24 / 4] & 0xFFFFFF, ebo = r[0x5C / 4] & 0xFFFFFF, base = r[0x20 / 4] & 0xFFFFFF;
+        for (u32 i = 0; i < n; i++) {
+            if (stream && !vc->count[vc->cur]) break;       /* ran dry: wait for the next list */
+            if (audible) {                                  /* between this sample and the next */
+                int l, rr, l2, r2;
+                if (stream) {
+                    Segment *s = &segs[(vc->first[vc->cur] + vc->seg) % (sizeof segs / sizeof segs[0])];
+                    fetch(h, fmt, 0, s->addr, vc->pos, &l, &rr);
+                    if (vc->pos + 1 < s->len) fetch(h, fmt, 0, s->addr, vc->pos + 1, &l2, &r2);
+                    else { l2 = l; r2 = rr; }
+                } else {
+                    fetch(h, fmt, 1, base, cbo, &l, &rr);
+                    u32 nx = cbo + 1 <= ebo ? cbo + 1 : ((fmt >> 25) & 1) ? lbo : cbo;
+                    fetch(h, fmt, 1, base, nx, &l2, &r2);
+                }
+                float t = (float)vc->frac, fl = l + (l2 - l) * t, fr = rr + (r2 - rr) * t;
+                mixbuf[i * 2] += fl * g[0] + fr * g[2];
+                mixbuf[i * 2 + 1] += fl * g[1] + fr * g[3];
+            }
+            vc->frac += step;
+            while (vc->frac >= 1.0) {
+                vc->frac -= 1.0;
+                if (stream) { stream_advance(h, vc); if (!vc->count[vc->cur]) break; continue; }
+                if (++cbo <= ebo) continue;
+                if ((fmt >> 25) & 1) { cbo = lbo; continue; }  /* loops */
+                vc->on = 0;                                     /* played to the end */
+                r[0x54 / 4] &= ~0x00200000u;
+                break;
+            }
+            if (!vc->on) break;
         }
-        r[0x58 / 4] = (r[0x58 / 4] & 0xFF000000u) | (vc->list_pos & 0xFFFFFF);
+        if (stream) r[0x58 / 4] = (r[0x58 / 4] & 0xFF000000u) | (vc->list_pos & 0xFFFFFF);
+        else r[0x58 / 4] = (r[0x58 / 4] & 0xFF000000u) | (cbo & 0xFFFFFF);
+    }
+    voices_heard = heard;
+    for (u32 i = 0; i < n * 2; i++) {
+        float v = mixbuf[i] * master;
+        out[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : (i16)v;
+    }
+}
+
+/* ---- sound out: mixed frames go into a ring that a writer thread feeds to the desktop's sound
+ * server (pw-cat, pacat or aplay, raw 48 kHz 16-bit stereo through a pipe). XR_AUDIO=0: silent;
+ * XR_WAV=file also records what was played. */
+#define RING 16384
+static i16 ring[RING * 2];
+static volatile u32 ring_in, ring_out;
+static u32 dropped;
+static FILE *player, *wav;
+static u32 wav_frames;
+static void *writer_thread(void *arg) {
+    (void)arg;
+    while (!quitting) {
+        u32 in = ring_in, out = ring_out;
+        if (in == out) { usleep(2000); continue; }
+        u32 n = in - out, at = out % RING;
+        if (n > RING - at) n = RING - at;
+        if (fwrite(&ring[at * 2], 4, n, player) != n) { rt_log("apu: the sound player stopped"); return NULL; }
+        fflush(player);
+        ring_out = out + n;
+    }
+    return NULL;
+}
+static void sound_open(void) {
+    signal(SIGPIPE, SIG_IGN);
+    if (getenv("XR_VOLUME")) master = (float)atof(getenv("XR_VOLUME"));
+    const char *w = getenv("XR_WAV");
+    if (w && (wav = fopen(w, "wb"))) {
+        static const u8 hdr[44] = {'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,2,0,
+                                   0x80,0xBB,0,0,0,0xEE,2,0,4,0,16,0,'d','a','t','a',0,0,0,0};
+        fwrite(hdr, 1, 44, wav);
+    }
+    const char *a = getenv("XR_AUDIO");
+    if (a && !strcmp(a, "0")) return;
+    static const char *cmds[] = {
+        "exec env -u LD_LIBRARY_PATH -u LD_PRELOAD pw-cat --playback --raw --format s16 --rate 48000 --channels 2 --latency 60ms - 2>/dev/null",
+        "exec env -u LD_LIBRARY_PATH -u LD_PRELOAD pacat --raw --format s16le --rate 48000 --channels 2 --latency-msec 60 2>/dev/null",
+        "exec env -u LD_LIBRARY_PATH -u LD_PRELOAD aplay -q -t raw -f S16_LE -r 48000 -c 2 2>/dev/null"};
+    static const char *names[] = {"pw-cat", "pacat", "aplay"};
+    for (int i = 0; i < 3; i++) {
+        char probe[64];
+        snprintf(probe, sizeof probe, "command -v %s >/dev/null 2>&1", names[i]);
+        if (system(probe) != 0) continue;
+        if (!(player = popen(cmds[i], "w"))) continue;
+        fcntl(fileno(player), F_SETPIPE_SZ, 8192);
+        rt_log("apu: sound plays through %s", names[i]);
+        pthread_t t;
+        pthread_create(&t, NULL, writer_thread, NULL);
+        return;
+    }
+    rt_log("apu: no sound player found (pw-cat, pacat, aplay): silent");
+}
+static u32 frames_mixed;
+static void sound_out(const i16 *f, u32 n) {
+    frames_mixed += n;
+    if (wav) {
+        fwrite(f, 4, n, wav);
+        wav_frames += n;
+        if ((wav_frames & ~4095u) != ((wav_frames - n) & ~4095u)) {   /* keep the header's sizes current */
+            long at = ftell(wav);
+            u32 d = wav_frames * 4, rf = d + 36;
+            fseek(wav, 4, SEEK_SET); fwrite(&rf, 4, 1, wav);
+            fseek(wav, 40, SEEK_SET); fwrite(&d, 4, 1, wav);
+            fseek(wav, at, SEEK_SET);
+            fflush(wav);
+        }
+    }
+    if (!player) return;
+    for (u32 i = 0; i < n; i++) {
+        if (ring_in - ring_out >= RING) { dropped += n - i; return; }
+        ring[(ring_in % RING) * 2] = f[i * 2];
+        ring[(ring_in % RING) * 2 + 1] = f[i * 2 + 1];
+        ring_in++;
     }
 }
 
@@ -223,6 +444,8 @@ void apu_summary(void) {
                r[0x58 / 4] & 0xFFFFFF, (int16_t)(r[0x7C / 4] >> 16), r[0x60 / 4], r[0x64 / 4], (r[1] & 0x01000000) ? " stream" : "");
     }
     rt_log("apu: %u scatter-gather pages set (entry 0 = %08X, 1 = %08X)", nsge, sge[0], sge[1]);
+    rt_log("apu: %u frames of sound mixed, %u played (%u dropped), %u voices audible at the end%s", frames_mixed, ring_out, dropped, voices_heard,
+           player ? "" : " (no player)");
     rt_log("apu: %u voice-idle traps delivered, %u waiting; %u stream lists played, %u notifiers written", idle_sent,
            idle_tail - idle_head, lists_done, notifies);
 }
@@ -250,18 +473,22 @@ void *apu_thread(void *arg) {
     (void)arg;
     KThreadInfo *t = calloc(1, sizeof *t);
     thread_setup_current(t, 0, 0);
-    u64 last = mono_ns();
+    for (int i = 0; i < 4096; i++) atten[i] = i >= 0xFFF ? 0 : (float)pow2(-(i / 64.0) / 6.0206);
+    sound_open();
+    static i16 frames[2 * 4800];
+    u64 start = mono_ns(), made = 0;                  /* frames mixed since the start */
     u32 raised = 0;
     while (!quitting) {
         usleep(1000);
-        u64 now = mono_ns();
-        double dt = (now - last) / 1e9;
-        last = now;
-        if (dt > 0.05) dt = 0.05;                     /* after a stall, don't race to catch up */
+        u64 want = (mono_ns() - start) * 48 / 1000000;
+        if (want > made + 2400) made = want - 2400;   /* after a stall, don't race to catch up */
+        u32 n = (u32)(want - made);
+        made = want;
         apu_tick();
         pthread_mutex_lock(&vp_lock);
-        vp_run(dt);
+        mix(n, frames);
         pthread_mutex_unlock(&vp_lock);
+        sound_out(frames, n);
         u32 ien = AREG(0x1004);
         if (!(ien & 1)) continue;
         u32 bits = 0;

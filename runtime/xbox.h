@@ -54,7 +54,16 @@ typedef struct KThreadInfo {
     int ldt_entry;
     int live_slot;     /* in the sampler's list */
     u32 stack_hi;      /* top of its stack, for crash call traces */
+    volatile u32 last_eip;   /* where the sampler last saw it in the game's code */
+    volatile int in_call;    /* kernel export it is inside (ordinal), or -1 */
+    volatile u32 call_from;  /* the game's return address for that call */
+    volatile u32 call_ebp;   /* and the game's frame pointer then */
+    volatile u32 samples;
+    u32 apc[16][4];          /* user APCs waiting for an alertable wait: routine and 3 arguments */
+    volatile int napc;
 } KThreadInfo;
+extern KThreadInfo *all_threads[64];
+extern int n_threads;
 void thread_setup_current(KThreadInfo *t, u32 stack_top, u32 stack_size);
 u32 thread_start(u32 system_routine, u32 start_routine, u32 start_context, u32 *thread_id, int suspended);  /* → KTHREAD */
 void kernel_thread_exited(u8 *kthread);

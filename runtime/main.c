@@ -139,6 +139,8 @@ static void json_str(FILE *o, const char *s) {
 }
 
 static int mapped_ok[8];
+KThreadInfo *all_threads[64];
+int n_threads;
 volatile u8 *ac97;
 volatile u32 *gpu;   /* our view of the GPU registers (0xFD000000) */
 static int region_written(u32 start, u32 size) {
@@ -202,6 +204,28 @@ void finish(const char *status, const char *detail) {
             rt_log("last sample: eip %08X eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X",
                    last_regs[0], last_regs[1], last_regs[2], last_regs[3], last_regs[4], last_regs[5], last_regs[6], last_regs[7], last_regs[8]);
             gpu_summary();
+            for (int i = 0; i < n_threads && i < 64; i++) {
+                KThreadInfo *t = all_threads[i];
+                if (!t || t->live_slot < 0) continue;     /* gone */
+                int c = t->in_call;
+                if (c >= 0) {
+                    /* the game's frames above the call (ebp chain, inside this thread's stack) */
+                    char fr[200]; int fn = 0;
+                    u32 bp = t->call_ebp, lo = t->stack_hi ? t->stack_hi - 0x900000u : 0;
+                    for (int d = 0; d < 8 && bp >= lo && bp + 8 <= t->stack_hi && !(bp & 3); d++) {
+                        u32 ret = ((u32 *)(uintptr_t)bp)[1];
+                        if (ret < xbe.base || ret >= xbe.base + xbe.image_size) break;
+                        fn += snprintf(fr + fn, sizeof fr - fn, " %08X", ret);
+                        u32 nb = ((u32 *)(uintptr_t)bp)[0];
+                        if (nb <= bp) break;
+                        bp = nb;
+                    }
+                    fr[fn] = 0;
+                    rt_log("thread %u: in %s (called from %08X; frames%s), last seen in game code at %08X", t->id, kname(c), t->call_from,
+                           fn ? fr : " ?", t->last_eip);
+                }
+                else rt_log("thread %u: in game code, last seen at %08X", t->id, t->last_eip);
+            }
             if (mapped_ok[1]) {   /* the audio processor's registers the game set */
                 char b[1200]; int n = 0, k = 0;
                 volatile u32 *ap = (volatile u32 *)(uintptr_t)0xFE800000u;
@@ -440,7 +464,9 @@ static void on_sample(int sig, siginfo_t *si, void *ctx) {
     (void)sig; (void)si;
     ucontext_t *uc = ctx;
     u32 eip = uc->uc_mcontext.gregs[REG_EIP];
+    if (cur_thread) cur_thread->samples++;
     if (eip < 0xC0000000u) {               /* the game's own code, not ours */
+        if (cur_thread) cur_thread->last_eip = eip;
         hot_add(eip);
         greg_t *g = uc->uc_mcontext.gregs;
         last_regs[0] = eip; last_regs[1] = g[REG_EAX]; last_regs[2] = g[REG_EBX]; last_regs[3] = g[REG_ECX];
@@ -529,6 +555,11 @@ void thread_setup_current(KThreadInfo *t, u32 stack_top, u32 stack_size) {
     stack_t ss = {.ss_sp = malloc(65536), .ss_size = 65536};
     sigaltstack(&ss, NULL);
     t->stack_hi = stack_top;
+    t->in_call = -1;
+    {
+        int k = __atomic_fetch_add(&n_threads, 1, __ATOMIC_SEQ_CST);
+        if (k < 64) all_threads[k] = t;
+    }
     t->kpcr = guest_alloc(0x400, 16, 0);
     t->kthread = guest_alloc(0x400, 16, 0);
     memset(t->kpcr, 0, 0x400);

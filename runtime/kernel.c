@@ -168,9 +168,44 @@ static int deadline_from(u32 ptimeout, struct timespec *dl) {
     return 1;
 }
 
+/* ---- user APCs: I/O completion routines and QueueUserAPC. They run when their thread does an
+ * alertable wait, which then returns STATUS_USER_APC. */
+#define ST_USER_APC 0x000000C0u
+static __thread int wait_alertable;
+/* call a game routine with three stack arguments; esp is restored after, whatever the routine pops */
+static u32 call_guest3(u32 fn, u32 x, u32 y, u32 z) {
+    u32 r;
+    __asm__ volatile("mov %%esp, %%esi\n\t"
+                     "push %4\n\tpush %3\n\tpush %2\n\t"
+                     "call *%1\n\t"
+                     "mov %%esi, %%esp"
+                     : "=a"(r) : "r"(fn), "r"(x), "r"(y), "r"(z) : "esi", "ecx", "edx", "memory", "cc");
+    return r;
+}
+static void queue_apc(KThreadInfo *t, u32 fn, u32 x, u32 y, u32 z) {
+    pthread_mutex_lock(&big);
+    if (t->napc < 16) { u32 *q = t->apc[t->napc]; q[0] = fn; q[1] = x; q[2] = y; q[3] = z; t->napc++; }
+    pthread_cond_broadcast(&wake);
+    pthread_mutex_unlock(&big);
+}
+static int apcs_pending(void) { return wait_alertable && cur_thread && cur_thread->napc; }
+static void deliver_apcs(void) {
+    for (;;) {
+        u32 q[4];
+        pthread_mutex_lock(&big);
+        if (!cur_thread->napc) { pthread_mutex_unlock(&big); return; }
+        memcpy(q, cur_thread->apc[0], sizeof q);
+        memmove(cur_thread->apc[0], cur_thread->apc[1], sizeof cur_thread->apc[0] * (size_t)(cur_thread->napc - 1));
+        cur_thread->napc--;
+        pthread_mutex_unlock(&big);
+        call_guest3(q[0], q[1], q[2], q[3]);
+    }
+}
+
 /* wait for one (any=1: any of; any=0: all of) dispatcher objects; returns index, or ST_TIMEOUT */
 static u32 wait_objs_locked(u32 *objs, int n, int any, u32 ptimeout);
 static u32 wait_objs(u32 *objs, int n, int any, u32 ptimeout) {
+    if (apcs_pending()) { deliver_apcs(); return ST_USER_APC; }
     /* a satisfied wait does not block: keep the CPU (as the Xbox does) */
     pthread_mutex_lock(&big);
     if (any) {
@@ -182,6 +217,7 @@ static u32 wait_objs(u32 *objs, int n, int any, u32 ptimeout) {
     cpu_give();
     u32 r = wait_objs_locked(objs, n, any, ptimeout);
     cpu_take();
+    if (r == ST_USER_APC) deliver_apcs();
     return r;
 }
 static u32 wait_objs_locked(u32 *objs, int n, int any, u32 ptimeout) {
@@ -198,6 +234,7 @@ static u32 wait_objs_locked(u32 *objs, int n, int any, u32 ptimeout) {
             if (all) { for (int i = 0; i < n; i++) if (objs[i]) obj_take(objs[i]); pthread_mutex_unlock(&big); return 0; }
         }
         if (quitting) { pthread_mutex_unlock(&big); pthread_exit(NULL); }
+        if (apcs_pending()) { pthread_mutex_unlock(&big); return ST_USER_APC; }
         /* objects can also change without our help (the game writes SignalState itself): wake often */
         struct timespec t;
         clock_gettime(CLOCK_REALTIME, &t);
@@ -298,6 +335,7 @@ K(KeQuerySystemTime) { u64 t = system_time(); memcpy(P(a[0]), &t, 8); return 0; 
 K(NtQuerySystemTime) { u64 t = system_time(); memcpy(P(a[0]), &t, 8); return ST_OK; }
 K(KeQueryInterruptTime) { UNUSED; return since_boot_100ns(); }
 K(KeDelayExecutionThread) {
+    if ((a[1] & 1) && cur_thread && cur_thread->napc) { wait_alertable = 1; deliver_apcs(); wait_alertable = 0; return ST_USER_APC; }
     i64 t;
     memcpy(&t, P(a[2]), 8);
     i64 rel = t < 0 ? -t : (i64)(t - (i64)system_time());
@@ -423,9 +461,20 @@ K(KeReleaseMutant) {
     return (u32)old;
 }
 /* KeWaitForSingleObject(Object, WaitReason, WaitMode, Alertable, Timeout*) */
-K(KeWaitForSingleObject) { u32 o = a[0]; u32 r = wait_objs(&o, 1, 1, a[4]); return r == ST_TIMEOUT ? ST_TIMEOUT : ST_OK; }
+K(KeWaitForSingleObject) {
+    u32 o = a[0];
+    wait_alertable = a[3] & 1;
+    u32 r = wait_objs(&o, 1, 1, a[4]);
+    wait_alertable = 0;
+    return r == ST_TIMEOUT || r == ST_USER_APC ? r : ST_OK;
+}
 /* KeWaitForMultipleObjects(Count, Object[], WaitType (0 all, 1 any), Reason, Mode, Alertable, Timeout*, WaitBlocks) */
-K(KeWaitForMultipleObjects) { return wait_objs((u32 *)P(a[1]), (int)a[0], a[2] == 1, a[6]); }
+K(KeWaitForMultipleObjects) {
+    wait_alertable = a[5] & 1;
+    u32 r = wait_objs((u32 *)P(a[1]), (int)a[0], a[2] == 1, a[6]);
+    wait_alertable = 0;
+    return r;
+}
 
 static u32 new_event_obj(int sync, int state) { u32 o = A(guest_alloc(16, 16, 0)); obj_init(o, sync ? D_SYNC_EVENT : D_NOTIFY_EVENT, state, 16); return o; }
 /* NtCreateEvent(Handle*, ObjectAttributes*, EventType (0 notification, 1 sync), InitialState) */
@@ -439,10 +488,18 @@ K(NtReleaseSemaphore) { u32 o = handle_obj(a[0]); if (!o) return ST_INVALID_HAND
 /* NtCreateMutant(Handle*, ObjectAttributes*, InitialOwner) */
 K(NtCreateMutant) { u32 o = A(guest_alloc(24, 16, 0)); u32 b[2] = {o, a[2]}; k_KeInitializeMutant(b); U32(a[0]) = h_new(H_MUTANT, NULL, o); return ST_OK; }
 K(NtReleaseMutant) { u32 o = handle_obj(a[0]); if (!o) return ST_INVALID_HANDLE; u32 b[2] = {o, 0}; u64 old = k_KeReleaseMutant(b); if (a[1]) U32(a[1]) = (u32)old; return ST_OK; }
+/* a file is signalled once its I/O is done, and ours is always done before the call returns */
+static u32 file_done_obj(void) {
+    static u32 o;
+    if (!o) o = new_event_obj(0, 1);   /* notification: stays signalled */
+    I32(o + 4) = 1;
+    return o;
+}
 static u32 nt_wait(u32 *hs, int n, int any, u32 timeout) {
     u32 objs[64];
     for (int i = 0; i < n && i < 64; i++) {
         objs[i] = handle_obj(hs[i]);
+        if (!objs[i] && h_get(hs[i]) && h_get(hs[i])->type == H_FILE) objs[i] = file_done_obj();
         if (!objs[i]) {
             Handle *h = h_get(hs[i]);
             if (!h) return ST_INVALID_HANDLE;
@@ -451,14 +508,15 @@ static u32 nt_wait(u32 *hs, int n, int any, u32 timeout) {
     return wait_objs(objs, n < 64 ? n : 64, any, timeout);
 }
 /* NtWaitForSingleObject(Handle, Alertable, Timeout*) and …Ex(Handle, WaitMode, Alertable, Timeout*) */
-K(NtWaitForSingleObject) { return nt_wait(&a[0], 1, 1, a[2]); }
-K(NtWaitForSingleObjectEx) { return nt_wait(&a[0], 1, 1, a[3]); }
+#define ALERTABLE(flag, call) ({ wait_alertable = (flag) & 1; u32 r_ = (call); wait_alertable = 0; r_; })
+K(NtWaitForSingleObject) { return ALERTABLE(a[1], nt_wait(&a[0], 1, 1, a[2])); }
+K(NtWaitForSingleObjectEx) { return ALERTABLE(a[2], nt_wait(&a[0], 1, 1, a[3])); }
 /* NtWaitForMultipleObjectsEx(Count, Handles*, WaitType, WaitMode, Alertable, Timeout*) */
-K(NtWaitForMultipleObjectsEx) { return nt_wait((u32 *)P(a[1]), (int)a[0], a[2] == 1, a[5]); }
+K(NtWaitForMultipleObjectsEx) { return ALERTABLE(a[4], nt_wait((u32 *)P(a[1]), (int)a[0], a[2] == 1, a[5])); }
 K(NtSignalAndWaitForSingleObjectEx) {
     u32 o = handle_obj(a[0]);
     if (o) { I32(o + 4) = I32(o + 4) + 1; signal_all(); }
-    return nt_wait(&a[1], 1, 1, a[4]);
+    return ALERTABLE(a[3], nt_wait(&a[1], 1, 1, a[4]));
 }
 
 /* --- critical sections: a recursive host lock per address */
@@ -570,7 +628,22 @@ K(KeSuspendThread) { UNUSED; return 0; }
 K(NtResumeThread) { if (a[1]) U32(a[1]) = 1; return ST_OK; }
 K(NtSuspendThread) { if (a[1]) U32(a[1]) = 0; return ST_OK; }
 K(NtSetInformationThread) { UNUSED; return ST_OK; }
-K(NtQueueApcThread) { UNUSED; return ST_OK; }
+/* NtQueueApcThread(ThreadHandle, ApcRoutine, Arg1, Arg2, Arg3) */
+K(NtQueueApcThread) {
+    u32 kt = a[0] == 0xFFFFFFFEu ? A(cur_thread->kthread) : handle_obj(a[0]);
+    for (int i = 0; i < n_threads && i < 64; i++)
+        if (all_threads[i] && A(all_threads[i]->kthread) == kt) { queue_apc(all_threads[i], a[1], a[2], a[3], a[4]); return ST_OK; }
+    return ST_INVALID_HANDLE;
+}
+K(RtlNtStatusToDosError);
+/* NtUserIoApcDispatcher(CompletionRoutine, IoStatusBlock, Reserved): what ReadFileEx/WriteFileEx pass
+ * as the APC routine; it calls the game's routine(ErrorCode, BytesTransferred, Overlapped) */
+K(NtUserIoApcDispatcher) {
+    u32 st = U32(a[1]), info = U32(a[1] + 4), err = 0;
+    if ((i32)st < 0) { u32 b[1] = {st}; err = (u32)k_RtlNtStatusToDosError(b); }
+    call_guest3(a[0], err, info, a[1]);
+    return 0;
+}
 
 /* --- DPCs and timers: one helper thread calls them */
 typedef struct { u32 dpc, a1, a2; } DpcItem;
@@ -743,12 +816,13 @@ K(NtReadFile) {
     if (a[7]) memcpy(&off, P(a[7]), 8); else off = file_pos(h);
     i64 n = dfile_read(h->host, P(a[5]), a[6], off);
     { static int tr = -1; if (tr < 0) tr = getenv("XR_TRACE_IO") ? atoi(getenv("XR_TRACE_IO")) : 0;
-      if (tr > 0) { tr--; rt_log("read: handle %u, %u bytes at %lld into %08X -> %lld (event %08X apc %08X)", a[0], a[6], (long long)off, a[5], (long long)n, a[1], a[2]); } }
+      if (tr > 0) { tr--; rt_log("read: handle %u, %u bytes at %lld into %08X -> %lld (event %08X apc %08X ctx %08X iosb %08X, from %08X)", a[0], a[6], (long long)off, a[5], (long long)n, a[1], a[2], a[3], a[4], cur_thread ? cur_thread->call_from : 0); } }
     if (n < 0) { iosb(a[4], ST_UNSUCCESSFUL, 0); return ST_UNSUCCESSFUL; }
     set_pos(h, off + n);
     if (n == 0 && a[6]) { iosb(a[4], ST_END_OF_FILE, 0); return ST_END_OF_FILE; }
     iosb(a[4], ST_OK, (u32)n);
     if (a[1]) { u32 o = handle_obj(a[1]); if (o) { I32(o + 4) = 1; signal_all(); } }
+    if (a[2] && cur_thread) queue_apc(cur_thread, a[2], a[3], a[4], 0);
     return ST_OK;
 }
 K(NtWriteFile) {
@@ -761,6 +835,7 @@ K(NtWriteFile) {
     set_pos(h, off + n);
     iosb(a[4], ST_OK, (u32)n);
     if (a[1]) { u32 o = handle_obj(a[1]); if (o) { I32(o + 4) = 1; signal_all(); } }
+    if (a[2] && cur_thread) queue_apc(cur_thread, a[2], a[3], a[4], 0);
     return ST_OK;
 }
 K(NtFlushBuffersFile) { iosb(a[1], ST_OK, 0); return ST_OK; }
@@ -1135,6 +1210,16 @@ K(XcRC4Key) { rc4_key(P(a[0]), a[1], P(a[2])); return 0; }
 K(XcRC4Crypt) { rc4_crypt(P(a[0]), a[1], P(a[2])); return 0; }
 /* XcHMAC(Key, KeyLen, Data1, Len1, Data2, Len2, Digest) */
 K(XcHMAC) { hmac_sha1(P(a[0]), a[1], P(a[2]), a[3], P(a[4]), a[5], P(a[6])); return 0; }
+/* XcDESKeyParity(Key, Length): every byte gets odd parity in its low bit */
+K(XcDESKeyParity) {
+    u8 *k = P(a[0]);
+    for (u32 i = 0; i < a[1]; i++) {
+        u8 b = k[i] & 0xFE;
+        int ones = __builtin_popcount(b);
+        k[i] = b | !(ones & 1);
+    }
+    return 0;
+}
 K(PhyInitialize) { UNUSED; return ST_OK; }
 K(PhyGetLinkState) { UNUSED; return 0; }   /* no link */
 /* IoQueryVolumeInformation(FileObject, Class, Length, Info*, ReturnedLength*): like the Nt one */
@@ -1211,6 +1296,7 @@ u64 hle_dispatch(u32 ord, u32 *args, u32 ecx, u32 edx) {
     game_ebp = *(u32 *)__builtin_frame_address(0);   /* the stub leaves ebp alone: the game's frame */
     if (ord >= KORD_MAX) return 0;
     note_call((int)ord);
+    if (cur_thread) { cur_thread->in_call = (int)ord; cur_thread->call_from = args[-1]; cur_thread->call_ebp = game_ebp; }
     u32 buf[16];
     u32 *a = args;
     if (kinds[ord] == K_FAST) {
@@ -1222,7 +1308,9 @@ u64 hle_dispatch(u32 ord, u32 *args, u32 ecx, u32 edx) {
     }
     Handler h = handlers[ord];
     if (!h) { note_unimplemented((int)ord); return 0; }
-    return h(a);
+    u64 r = h(a);
+    if (cur_thread) cur_thread->in_call = -1;
+    return r;
 }
 
 static void reg(const char *name, Handler h) {
@@ -1291,7 +1379,7 @@ void kernel_init(void) {
     R(RtlMultiByteToUnicodeN); R(RtlUnicodeToMultiByteN); R(RtlNtStatusToDosError);
     R(RtlTimeToTimeFields); R(RtlTimeFieldsToTime); R(RtlUnwind); R(RtlGetCallersAddress); R(RtlCaptureContext);
     R(RtlRip); R(RtlAssert);
-    R(XcSHAInit); R(XcSHAUpdate); R(XcSHAFinal); R(XcRC4Key); R(XcRC4Crypt); R(XcHMAC);
+    R(XcSHAInit); R(XcSHAUpdate); R(XcSHAFinal); R(XcRC4Key); R(XcRC4Crypt); R(XcHMAC); R(NtUserIoApcDispatcher); R(XcDESKeyParity);
     R(PhyInitialize); R(PhyGetLinkState); R(IoQueryVolumeInformation);
     pthread_t t;
     pthread_create(&t, NULL, ticker, NULL);

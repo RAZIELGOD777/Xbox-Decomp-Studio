@@ -60,6 +60,8 @@ typedef struct KThreadInfo {
     volatile u32 call_from;  /* the game's return address for that call */
     volatile u32 call_ebp;   /* and the game's frame pointer then */
     volatile u32 samples;
+    volatile u32 waiting_on[4]; /* the objects (KEVENT… addresses) of the wait it is in, for the summary */
+    volatile int nwaiting;
     u32 apc[256][4];          /* user APCs waiting for an alertable wait: routine and 3 arguments */
     volatile int napc;
 } KThreadInfo;

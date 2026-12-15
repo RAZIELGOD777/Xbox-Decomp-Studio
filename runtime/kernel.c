@@ -340,6 +340,18 @@ static void obj_take(u32 o) {   /* a wait was satisfied: what that does to the o
     else if (t == D_MUTANT) { I32(o + 4) -= 1; U32(o + 0x10) = A(cur_thread->kthread); }
 }
 static void signal_all(void) { pthread_cond_broadcast(&wake); }
+/* a pulsed event (KePulseEvent) wakes the threads waiting on it at that moment and is left not
+ * signalled: each pulse counts up the event's number here, and a wait that began before the count
+ * went up is satisfied, however late its thread gets to run (call with big held) */
+static struct { u32 obj, n; } pulses[512];
+static u32 *pulse_slot(u32 o, int make) {
+    for (u32 i = (o >> 4) % 512, k = 0; k < 512; k++, i = (i + 1) % 512) {
+        if (pulses[i].obj == o) return &pulses[i].n;
+        if (!pulses[i].obj) { if (!make) return NULL; pulses[i].obj = o; return &pulses[i].n; }
+    }
+    return NULL;
+}
+static u32 pulse_count(u32 o) { u32 *c = pulse_slot(o, 0); return c ? *c : 0; }
 
 /* timeout: NULL = forever; negative = relative 100 ns; positive = absolute system time */
 static int deadline_from(u32 ptimeout, struct timespec *dl) {
@@ -391,34 +403,52 @@ static void deliver_apcs(void) {
 }
 
 /* wait for one (any=1: any of; any=0: all of) dispatcher objects; returns index, or ST_TIMEOUT */
-static u32 wait_objs_locked(u32 *objs, int n, int any, u32 ptimeout);
+/* XR_TRACE_EVENT=addr: who sets, clears and pulses that event, and who waits on it */
+static int traced_event(u32 o) {
+    static long t = -1;
+    if (t < 0) t = getenv("XR_TRACE_EVENT") ? strtol(getenv("XR_TRACE_EVENT"), NULL, 16) : 0;
+    return t && (u32)t == o;
+}
+#define TRACE_EVENT(o, what) do { if (traced_event(o)) rt_log("event %08X %s (thread %d, from %08X)", (o), (what), cur_thread ? (int)cur_thread->id : -1, cur_thread ? cur_thread->call_from : 0); } while (0)
+static u32 wait_objs_locked(u32 *objs, int n, int any, u32 ptimeout, const u32 *pulsed);
 static u32 wait_objs(u32 *objs, int n, int any, u32 ptimeout) {
     if (apcs_pending()) { deliver_apcs(); return ST_USER_APC; }
     /* a satisfied wait does not block: keep the CPU (as the Xbox does) */
+    u32 pulsed[64];
     pthread_mutex_lock(&big);
+    for (int i = 0; i < n && i < 64; i++) pulsed[i] = objs[i] ? pulse_count(objs[i]) : 0;
     if (any) {
         for (int i = 0; i < n; i++)
             if (objs[i] && obj_signaled(objs[i])) { obj_take(objs[i]); pthread_mutex_unlock(&big); return (u32)i; }
     }
     pthread_mutex_unlock(&big);
-    if (ptimeout) { i64 t; memcpy(&t, P(ptimeout), 8); if (t == 0) return wait_objs_locked(objs, n, any, ptimeout); }
+    if (ptimeout) { i64 t; memcpy(&t, P(ptimeout), 8); if (t == 0) return wait_objs_locked(objs, n, any, ptimeout, pulsed); }
+    if (cur_thread) { for (int i = 0; i < n && i < 4; i++) cur_thread->waiting_on[i] = objs[i]; cur_thread->nwaiting = n; }
+    for (int i = 0; i < n; i++) TRACE_EVENT(objs[i], "waited on");
     cpu_give();
-    u32 r = wait_objs_locked(objs, n, any, ptimeout);
+    u32 r = wait_objs_locked(objs, n, any, ptimeout, pulsed);
     cpu_take();
+    if (cur_thread) cur_thread->nwaiting = 0;
     if (r == ST_USER_APC) deliver_apcs();
+    if (r == ST_TIMEOUT && ptimeout && getenv("XR_TRACE_WAIT")) {   /* waits that ran out (50 ms or longer) */
+        i64 t; memcpy(&t, P(ptimeout), 8);
+        if (t <= -500000) rt_log("wait: timed out after %lld ms on %08X%s (thread %d, from %08X)", (long long)(-t / 10000), objs[0],
+                                 n > 1 ? " and others" : "", cur_thread ? cur_thread->id : -1, cur_thread ? cur_thread->call_from : 0);
+    }
     return r;
 }
-static u32 wait_objs_locked(u32 *objs, int n, int any, u32 ptimeout) {
+static u32 wait_objs_locked(u32 *objs, int n, int any, u32 ptimeout, const u32 *pulsed) {
     struct timespec dl;
     int has = deadline_from(ptimeout, &dl);
     pthread_mutex_lock(&big);
+#define READY(i) (obj_signaled(objs[i]) || (i < 64 && pulse_count(objs[i]) != pulsed[i]))
     for (;;) {
         if (any) {
             for (int i = 0; i < n; i++)
-                if (objs[i] && obj_signaled(objs[i])) { obj_take(objs[i]); pthread_mutex_unlock(&big); return (u32)i; }
+                if (objs[i] && READY(i)) { obj_take(objs[i]); pthread_mutex_unlock(&big); return (u32)i; }
         } else {
             int all = 1;
-            for (int i = 0; i < n; i++) if (objs[i] && !obj_signaled(objs[i])) all = 0;
+            for (int i = 0; i < n; i++) if (objs[i] && !READY(i)) all = 0;
             if (all) { for (int i = 0; i < n; i++) if (objs[i]) obj_take(objs[i]); pthread_mutex_unlock(&big); return 0; }
         }
         if (quitting) { pthread_mutex_unlock(&big); pthread_exit(NULL); }
@@ -725,10 +755,20 @@ K(XeUnloadSection) { if (U32(a[0] + 24)) U32(a[0] + 24) -= 1; return ST_OK; }
 
 /* --- events, semaphores, mutants, waits */
 K(KeInitializeEvent) { obj_init(a[0], a[1] ? D_SYNC_EVENT : D_NOTIFY_EVENT, (i32)a[2], 16); return 0; }
-K(KeSetEvent) { pthread_mutex_lock(&big); i32 old = I32(a[0] + 4); I32(a[0] + 4) = 1; pthread_mutex_unlock(&big); signal_all(); return (u32)old; }
-K(KeResetEvent) { pthread_mutex_lock(&big); i32 old = I32(a[0] + 4); I32(a[0] + 4) = 0; pthread_mutex_unlock(&big); return (u32)old; }
-K(KeClearEvent) { I32(a[0] + 4) = 0; return 0; }
-K(KePulseEvent) { i32 old = I32(a[0] + 4); I32(a[0] + 4) = 1; signal_all(); usleep(100); I32(a[0] + 4) = 0; return (u32)old; }
+K(KeSetEvent) { TRACE_EVENT(a[0], "set"); pthread_mutex_lock(&big); i32 old = I32(a[0] + 4); I32(a[0] + 4) = 1; pthread_mutex_unlock(&big); signal_all(); return (u32)old; }
+K(KeResetEvent) { TRACE_EVENT(a[0], "reset"); pthread_mutex_lock(&big); i32 old = I32(a[0] + 4); I32(a[0] + 4) = 0; pthread_mutex_unlock(&big); return (u32)old; }
+K(KeClearEvent) { TRACE_EVENT(a[0], "cleared"); I32(a[0] + 4) = 0; return 0; }
+K(KePulseEvent) {
+    TRACE_EVENT(a[0], "pulsed");
+    pthread_mutex_lock(&big);
+    i32 old = I32(a[0] + 4);
+    u32 *c = pulse_slot(a[0], 1);
+    if (c) (*c)++;
+    I32(a[0] + 4) = 0;
+    pthread_mutex_unlock(&big);
+    signal_all();
+    return (u32)old;
+}
 K(KeInitializeSemaphore) { obj_init(a[0], D_SEMAPHORE, (i32)a[1], 20); U32(a[0] + 16) = a[2]; return 0; }
 K(KeReleaseSemaphore) {
     pthread_mutex_lock(&big);
@@ -977,6 +1017,8 @@ static u64 set_timer(u32 timer, u32 lo, u32 hi, u32 period, u32 dpc) {
     timers[i].period = period;
     timers[i].dpc = dpc;
     I32(timer + 4) = 0;
+    if (getenv("XR_TRACE_TIMER")) rt_log("timer %08X set: %llu ms%s, period %u, DPC %08X (routine %08X) from %08X", timer, (unsigned long long)(rel / 10000),
+                                         t < 0 ? "" : " (absolute)", period, dpc, dpc ? U32(dpc + 0x0C) : 0, cur_thread ? cur_thread->call_from : 0);
     pthread_cond_signal(&dq_wake);
     pthread_mutex_unlock(&big);
     return was;
@@ -988,6 +1030,7 @@ K(KeCancelTimer) {
     int was = 0;
     for (int i = 0; i < ntimers; i++) if (timers[i].timer == a[0]) { timers[i] = timers[--ntimers]; was = 1; break; }
     pthread_mutex_unlock(&big);
+    if (getenv("XR_TRACE_TIMER")) rt_log("timer %08X cancelled%s", a[0], was ? "" : " (it had already fired)");
     return was;
 }
 /* NtCreateTimer(Handle*, ObjectAttributes*, TimerType), NtSetTimerEx(Handle, DueTime*, Apc, ApcMode, Context, Resume, Period, Prev*) */
@@ -1010,6 +1053,7 @@ static void *dpc_thread(void *arg) {
                 if (timers[i].period) timers[i].due_ms = now + timers[i].period;
                 else { timers[i] = timers[--ntimers]; i--; }
                 if (dpc && dq_tail - dq_head < 1024) { dq[dq_tail % 1024] = (DpcItem){dpc, 0, 0}; dq_tail++; }
+                if (getenv("XR_TRACE_TIMER")) rt_log("timer %08X fired (DPC %08X)", tm, dpc);
                 pthread_cond_broadcast(&wake);
             }
         }

@@ -20,11 +20,14 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+static int tsc_trap = -1;   /* RDTSC traps on game threads (see tsc_emulate) */
+static u32 tsc_reads;
 
 Xbe xbe;
 const char *game_path = "";
@@ -222,6 +225,7 @@ void finish(const char *status, const char *detail) {
             gpu_summary();
             apu_summary();
             usb_summary();
+            if (tsc_trap > 0) rt_log("cpu: %u time stamp counter reads by the game, answered at 733 MHz", tsc_reads);
             kernel_memory_summary();
             for (int i = 0; i < n_threads && i < 64; i++) {
                 KThreadInfo *t = all_threads[i];
@@ -240,8 +244,13 @@ void finish(const char *status, const char *detail) {
                         bp = nb;
                     }
                     fr[fn] = 0;
-                    rt_log("thread %u: in %s (called from %08X; frames%s), last seen in game code at %08X", t->id, kname(c), t->call_from,
-                           fn ? fr : " ?", t->last_eip);
+                    char w[120] = ""; int wn = 0;
+                    for (int k = 0; k < t->nwaiting && k < 4; k++) {
+                        u32 o = t->waiting_on[k];
+                        wn += snprintf(w + wn, sizeof w - wn, "%s%08X (type %u, state %d)", k ? ", " : "; waiting on ", o, *(u8 *)(uintptr_t)o, *(i32 *)(uintptr_t)(o + 4));
+                    }
+                    rt_log("thread %u: in %s (called from %08X; frames%s%s), last seen in game code at %08X", t->id, kname(c), t->call_from,
+                           fn ? fr : " ?", w, t->last_eip);
                 }
                 else rt_log("thread %u: in game code, last seen at %08X", t->id, t->last_eip);
             }
@@ -405,8 +414,17 @@ static int probe_hit(ucontext_t *uc) {
         if (probe_at[i] != at) continue;
         static long skip = -1;
         if (skip < 0) skip = getenv("XR_PROBE_SKIP") ? atol(getenv("XR_PROBE_SKIP")) : 0;
-        u32 hit = probe_hits[i]++;
-        if (hit >= (u32)skip && hit < (u32)skip + 8) {
+        static double after = -1;
+        static struct timespec t0;
+        if (after < 0) { after = getenv("XR_PROBE_AFTER") ? atof(getenv("XR_PROBE_AFTER")) : 0; clock_gettime(CLOCK_MONOTONIC, &t0); }
+        struct timespec tn;
+        clock_gettime(CLOCK_MONOTONIC, &tn);
+        int late = (tn.tv_sec - t0.tv_sec) + (tn.tv_nsec - t0.tv_nsec) / 1e9 >= after;
+        static long only = -1;   /* XR_PROBE_THREAD=n: only that thread's visits */
+        if (only < 0) only = getenv("XR_PROBE_THREAD") ? atol(getenv("XR_PROBE_THREAD")) : 0;
+        if (only && (!cur_thread || cur_thread->id != (u32)only)) late = 0;
+        u32 hit = late ? probe_hits[i]++ : 0;
+        if (late && hit >= (u32)skip && hit < (u32)skip + 8) {
             u32 *sp = (u32 *)(uintptr_t)g[REG_ESP];
             if (getenv("XR_PROBE_STR")) {   /* the text each register points to, read safely */
                 static const int regs[] = {REG_EAX, REG_EBX, REG_ECX, REG_EDX, REG_ESI, REG_EDI};
@@ -426,6 +444,16 @@ static int probe_hit(ucontext_t *uc) {
             rt_log("probe %08X hit %u (thread %u): eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X | %08X %08X %08X %08X",
                    at, hit, cur_thread ? cur_thread->id : 0, (u32)g[REG_EAX], (u32)g[REG_EBX], (u32)g[REG_ECX], (u32)g[REG_EDX],
                    (u32)g[REG_ESI], (u32)g[REG_EDI], (u32)g[REG_EBP], (u32)g[REG_ESP], sp[0], sp[1], sp[2], sp[3]);
+            if (getenv("XR_PROBE_STACK")) {     /* words on the stack that point into the game's code: the likely callers */
+                char out[400]; int n = 0, k = 0;
+                for (u32 w = 0; w < 512 && k < 16; w++) {
+                    u32 v = sp[w];
+                    if (v > xbe.base + 0x1000 && v < xbe.base + xbe.image_size && *(u8 *)(uintptr_t)(v - 5) == 0xE8) {   /* after a call */
+                        n += snprintf(out + n, sizeof out - n, " %08X", v); k++;
+                    }
+                }
+                rt_log("probe %08X callers:%s", at, out);
+            }
         }
         *(u8 *)(uintptr_t)at = probe_byte[i];   /* run the real instruction once, single-stepped */
         g[REG_EIP] = at;
@@ -473,8 +501,44 @@ static void on_trap(int sig, siginfo_t *si, void *ctx) {
     trap_page = 0;
 }
 
+/* ---- the time stamp counter. Games read RDTSC and take it to count at the Xbox's 733 MHz; this PC's
+ * counts several times faster, so their clocks would run fast (Corvette's frame queue jams on the
+ * loading screen). Game threads have RDTSC trap (PR_TSC_SIGSEGV) and get the 733 MHz count that
+ * KeQueryPerformanceCounter gives. Our own clock reads go straight to the system (the C library's
+ * fast path reads the counter itself and would trap too); XR_HOST_TSC=1 turns this off. */
+int clock_gettime(clockid_t c, struct timespec *t) { return (int)syscall(SYS_clock_gettime, c, t); }
+static __thread int tsc_host;      /* our code on this thread needed the real counter: it is on until game code runs again */
+static void tsc_trap_thread(void) {
+    if (tsc_trap < 0) tsc_trap = !getenv("XR_HOST_TSC");
+    if (tsc_trap) prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);
+}
+static int tsc_emulate(ucontext_t *uc) {
+    greg_t *g = uc->uc_mcontext.gregs;
+    const u8 *c = (const u8 *)(uintptr_t)(u32)g[REG_EIP];
+    int len = (c[0] == 0x0F && c[1] == 0x31) ? 2 : (c[0] == 0x0F && c[1] == 0x01 && c[2] == 0xF9) ? 3 : 0;   /* rdtsc, rdtscp */
+    if (!len) return 0;
+    if ((u32)g[REG_EIP] >= 0xC0000000u) {     /* ours (or the C library's): let it read the real counter */
+        prctl(PR_SET_TSC, PR_TSC_ENABLE, 0, 0, 0);
+        tsc_host = 1;
+        static int said;
+        if (said++ < 5) rt_log("cpu: our code at %08X read the time stamp counter (thread %d)", (u32)g[REG_EIP], cur_thread ? (int)cur_thread->id : -1);
+        return 1;
+    }
+    u64 v = perf_counter();
+    g[REG_EAX] = (u32)v;
+    g[REG_EDX] = (u32)(v >> 32);
+    if (len == 3) g[REG_ECX] = 0;
+    g[REG_EIP] += len;
+    tsc_reads++;
+    return 1;
+}
+static void tsc_back_on_trap(u32 eip) {   /* game code again: trap its reads again */
+    if (tsc_host && eip < 0xC0000000u) { prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0); tsc_host = 0; }
+}
+
 static void on_fault(int sig, siginfo_t *si, void *ctx) {
     ucontext_t *uc = ctx;
+    if (sig == SIGSEGV && tsc_trap > 0 && tsc_emulate(uc)) return;
     if (sig == SIGSEGV && emulate_io(uc)) return;
     if (sig == SIGSEGV && mmio_write_begin(uc, (u32)(uintptr_t)si->si_addr)) return;
     u32 eip = uc->uc_mcontext.gregs[REG_EIP];
@@ -518,6 +582,7 @@ static void on_sample(int sig, siginfo_t *si, void *ctx) {
     (void)sig; (void)si;
     ucontext_t *uc = ctx;
     u32 eip = uc->uc_mcontext.gregs[REG_EIP];
+    tsc_back_on_trap(eip);
     if (cur_thread) cur_thread->samples++;
     if (eip < 0xC0000000u) {               /* the game's own code, not ours */
         if (cur_thread) cur_thread->last_eip = eip;
@@ -574,6 +639,7 @@ static void on_slice(int sig, siginfo_t *si, void *ctx) {
     (void)sig; (void)si;
     ucontext_t *uc = ctx;
     u32 eip = uc->uc_mcontext.gregs[REG_EIP];
+    tsc_back_on_trap(eip);
     if (eip >= 0xC0000000u || cpu_depth != 1 || !cpu_waiting) return;
     int saved = errno;
     cpu_give();
@@ -623,6 +689,7 @@ void thread_setup_current(KThreadInfo *t, u32 stack_top, u32 stack_size) {
     sigaltstack(&ss, NULL);
     t->stack_hi = stack_top;
     t->in_call = -1;
+    tsc_trap_thread();
     {
         int k = __atomic_fetch_add(&n_threads, 1, __ATOMIC_SEQ_CST);
         if (k < 64) all_threads[k] = t;

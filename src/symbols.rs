@@ -28,8 +28,8 @@ pub const KNOWN: &[Known] = &[
             path: "config/game.toml", license: "MIT" },
 ];
 
-/// Other projects for the same games, shown as links only (their licences don't allow using their
-/// data in this MIT-licensed studio, or the map is for a different executable).
+/// Other projects for the same games, shown as links only (no licence, or one that doesn't allow
+/// using their data here, or the map is for a different executable).
 pub const LINKS: &[(u32, &str, &str)] = &[
     (0x4D530004, "halo-re/halo", "decompilation of a 2001 pre-release build (01.10.12.2276), no licence: reading only"),
     (0x4D530004, "OpenCommunityEdition/OpenCE", "Halo decompilation, AGPL-3.0"),

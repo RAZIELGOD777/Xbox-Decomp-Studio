@@ -1,6 +1,7 @@
 /* Xbox Studio native runtime: runs an original Xbox game's x86 code directly on the PC's CPU, in a
  * 32-bit Linux process, with the Xbox kernel replaced by our own implementation (kernel.c).
- * Written from scratch for Xbox Studio (MIT). No Microsoft code; no code from other emulators. */
+ * Xbox Studio, GPL-2.0-only. Mostly written for this project; where xemu's code or its way of doing
+ * something is followed (xemu: GPL-2, parts LGPL-2.1+), the file says so. No Microsoft code. */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -114,7 +115,9 @@ void nv2a_frame(void);
 void nv2a_flush(void);      /* draw the queued triangles now */      /* a frame is done: decoded textures are thrown away */
 extern const char *frame_path, *live_path;   /* --frame: where the picture goes; --live: the studio's live view */
 void kernel_interrupt(u32 vector);
-void kernel_call_soon(u32 fn, u32 arg);   /* a game routine(arg), run on the DPC thread */
+void kernel_call_soon(u32 fn, u32 arg);
+void slice_point(void);   /* yield now if the time slice ended in our code */
+extern struct KThreadInfo *volatile cpu_owner_info;   /* a game routine(arg), run on the DPC thread */
 /* ---- USB (usb.c): the host controller and a gamepad */
 extern volatile u32 *usbr;
 extern const char *input_path;

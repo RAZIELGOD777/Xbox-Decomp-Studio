@@ -79,8 +79,8 @@ tool (MIT); the implementation is the studio's own.
 
 ## Native runtime
 
-The Xbox has a Pentium III, so its game code is ordinary 32-bit x86. The runtime (`runtime/*.c`, written from
-scratch for this project) runs that code directly on your PC instead of emulating a CPU:
+The Xbox has a Pentium III, so its game code is ordinary 32-bit x86. The runtime (`runtime/*.c`, written for this
+project; where it follows xemu's code the file says so, see License) runs that code directly on your PC instead of emulating a CPU:
 
 - **Loader**: maps the XBE at its own address (0x10000 and up) in a 32-bit Linux process, sets up TLS and
   each thread's processor block (`fs`), and points the game's kernel imports at our functions.
@@ -91,18 +91,26 @@ scratch for this project) runs that code directly on your PC instead of emulatin
   user APCs (I/O completion routines), critical sections, files, devices, strings, settings, and the
   SHA-1/HMAC/RC4 helpers (written from the public specs). Console key exports are all zeros.
 - **One CPU**: like the Xbox, only one game thread runs at a time (5 ms time slices; waits hand the CPU
-  over), so a game's threads never race in ways the console never allowed.
+  over), so a game's threads never race in ways the console never allowed. A slice that ends while the
+  thread is in the runtime's own code (a kernel call, an emulated instruction) is given up on the way
+  back to the game, so a game polling the clock in a loop can't keep the CPU from its interrupts.
+- **Time stamp counter**: games read `rdtsc` and take it to count at the Xbox's 733 MHz. Game threads
+  have it trap and get the same 733 MHz count `KeQueryPerformanceCounter` gives (`XR_HOST_TSC=1`
+  leaves the PC's own counter, which runs several times faster).
 - **Drives**: `D:` is the game folder or its `.iso` (read in place); `E:`, `T:`, `U:`, `Z:` are folders under
   `~/.local/share/xbox-studio/saves/<title ID>`.
 - **GPU stand-in** (`gpu.c`): runs the game's command buffer (jumps, calls, returns), finds DMA objects in
   instance memory, releases semaphores and fences, writes visibility-test reports, handles software
-  methods, clears the screen, raises 60 Hz vertical blank interrupts and calls the game's GPU interrupt
+  methods (and, for Direct3D builds whose software methods are off, runs push-buffer callbacks on the
+  DPC thread), clears the screen, raises 60 Hz vertical blank interrupts and calls the game's GPU interrupt
   handler. Triangles are drawn by `nv2a.c` (below). The last finished frame is saved and shown on the Play card.
 - **Audio processor** (`apu.c`): the AC97 codec reports ready and the DSPs' command mailbox is answered,
   so DirectSound starts. The voice processor's commands are decoded into per-voice records as on the
   hardware; stream voices play through their scatter lists in real time and notify the driver as each
-  list finishes (movies pace themselves on this), and voices that stop report "idle" through the front
-  end's trap.
+  list finishes (movies pace themselves on this). As in xemu, a voice turned on goes onto its voice
+  list, a voice turned off has its notifier marked done, and a voice that stopped is reported "idle"
+  once through the front end's trap (`XR_APU_LISTWALK=1` finds idle voices by walking the lists every
+  frame, as xemu does).
 - **Sound**: every voice is mixed at 48 kHz at its own pitch and volumes: 8/16/24/32-bit PCM and Xbox
   ADPCM, mono or stereo, from stream segments or from buffers (through the scatter-gather table),
   looping or playing to the end. The speaker mix bins (front, centre, back) go to stereo and play through
@@ -137,11 +145,12 @@ scratch for this project) runs that code directly on your PC instead of emulatin
   X B, C X, V Y, Q/E left/right trigger, 1/2 white/black, WASD left stick, IJKL right stick — and a
   joystick on `/dev/input/js*` (Xbox-style layout) works too.
 
-Status (30-second runs): all 8 test games run without crashing. Halo shows its main menu (and with the gamepad goes on through profile, difficulty and into its first level's opening cutscene, drawn in 3D), Black its
+Status (45-second runs): all 8 test games run without crashing, also six JSRFs at once. Halo shows its main menu (and with the gamepad goes on through profile, difficulty and into its first level's opening cutscene, drawn in 3D), Black its
 title screen (Start takes it on through the hard disk check, the opening credits and the next
 movie to its main menu, about 3 minutes in; that movie's picture is still garbled), 007 its legal screen, Close Combat its title background, JSRF its intro logos, Army
 Men its intro movie and loading screen, Forza its intro movie, Corvette its legal screens (its TDK
-movie stays black). Black's and Corvette's XMV movies need a decoder. Halo, Army Men, 007, Corvette and Close Combat make sound. Next: getting into
+movie stays black; with the gamepad it goes through its menus, shows the car on the colour screen,
+and races). Black's and Corvette's XMV movies need a decoder. Halo, Army Men, 007, Corvette and Close Combat make sound. Next: getting into
 menus and 3D scenes, then the effects DSPs.
 
 Debugging aids (environment variables for `runtime/`): `XR_PROBE=addr,…` logs registers each time the
@@ -156,7 +165,13 @@ logging, `XR_TRACE_2D=n` logs 2D object methods, `XR_TRACE_USB=n` logs USB regis
 seconds (held 0.15 s or `+seconds`), `XR_TRACE_PCI=1` logs PCI configuration accesses, `XR_STRICT_MEMORY=1` turns off overflow pages
 (virtual memory past the console's 64 MB, used only when a game runs out), `XR_DUMP_RAW=addr:pitch:w:h:file.ppm` saves a buffer, `XR_TRACE_FLIPS=1` logs frames, `XR_TRACE_MEM=1` logs allocations, `XR_PEEK=addr[:off],…` prints game
 memory at the end (`addr:off` follows a pointer), `XR_PROBE_STR=1` shows the text probe registers point
-to, and the end of every run lists each thread with the kernel call it is in.
+to, and the end of every run lists each thread with the kernel call it is in and the objects it waits
+on. `XR_PROBE_AFTER=seconds`, `XR_PROBE_THREAD=n` and `XR_PROBE_STACK=1` limit probes to a time and a
+thread and list likely callers; `XR_TRACE_EVENT=addr` logs who sets and waits on one event,
+`XR_TRACE_TIMER=1` timers set, cancelled and fired, `XR_TRACE_WAIT=1` waits of 50 ms or more that
+time out, `XR_TRACE_HOLD=1` a thread keeping the CPU from others for half a second,
+`XR_TRACE_SLICE=n` every n-th time slice, and `XR_TRACE_FECTL=1` the audio front end's control
+register and late audio interrupts.
 
 ## Build
 
@@ -173,4 +188,12 @@ cargo build --release
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+GPL-2.0-only. See [LICENSE](LICENSE). Copyright (c) 2026 RAZIELGOD777 and the authors credited below.
+
+Up to version 3289b21 the studio was MIT; from then on it is GPL-2.0, so it can take code from the
+Xbox emulator xemu (https://github.com/xemu-project/xemu, GPL-2, parts LGPL-2.1-or-later). Where the
+runtime follows xemu's code, the file says which xemu file and whose copyright:
+
+- `runtime/apu.c`: voice lists, idle-voice traps and voice-off notifiers, after xemu's
+  `hw/xbox/mcpx/apu/vp/vp.c` (LGPL-2.1-or-later; (c) 2012 espes, 2018-2019 Jannik Vogel,
+  2019-2025 Matt Borgerson).

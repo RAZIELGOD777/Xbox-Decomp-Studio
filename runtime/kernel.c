@@ -1704,6 +1704,7 @@ u64 hle_dispatch(u32 ord, u32 *args, u32 ecx, u32 edx) {
     if (!h) { note_unimplemented((int)ord); return 0; }
     u64 r = h(a);
     if (cur_thread) cur_thread->in_call = -1;
+    slice_point();
     return r;
 }
 

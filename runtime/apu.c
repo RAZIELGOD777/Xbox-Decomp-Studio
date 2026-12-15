@@ -1,6 +1,9 @@
 /* The audio processor (MCPX APU), from the game's side: its registers at 0xFE800000, the voice
- * processor's command window at 0xFE820000 and its two DSPs' command mailboxes. Written from scratch
- * from how the games' DirectSound drivers use the hardware. */
+ * processor's command window at 0xFE820000 and its two DSPs' command mailboxes. Written for this
+ * project from how the games' DirectSound drivers use the hardware; the voice lists, the idle-voice
+ * trap and the voice-off notifier follow xemu's hw/xbox/mcpx/apu/vp/vp.c (LGPL-2.1-or-later,
+ * (c) 2012 espes, 2018-2019 Jannik Vogel, 2019-2025 Matt Borgerson), here under GPL-2.0 as the
+ * LGPL allows. */
 #define _GNU_SOURCE
 #include "xbox.h"
 #include <pthread.h>
@@ -19,15 +22,19 @@ volatile u32 *apu;              /* our untrapped view of the registers */
 static inline volatile u32 *ram(u32 phys) { return hw_ram(phys); }
 
 static int trace = -1;
-/* the front end's trap queue: "voice went idle" messages (method 0x8000, parameter = voice handle)
- * the driver asked to see (FETFORCE1 bit 15) */
+/* "voice went idle" traps (method 0x8000, parameter = voice handle), which the driver asks for with
+ * FETFORCE1 bit 15. As in xemu (hw/xbox/mcpx/apu/vp/vp.c, LGPL-2.1+): the voice processor walks its
+ * three voice lists (2D, 3D, multipass: top-of-list registers 0x2054, 0x2060, 0x206C, linked through
+ * the low half of each record's +0x7C) every frame, and reports a voice that is on a list but no
+ * longer active (state bit 21). A voice is only reported while the driver still has it on a list. */
+static u32 idle_sent;
+/* reported already: the driver unlinks the voice in its own time (a DPC after the trap), and must
+ * not hear about it twice (it frees the voice the first time). Cleared by the next VOICE_ON. */
+static u8 idle_told[0x10000 / 8];
+static const u32 list_top[3] = {0x2054, 0x2060, 0x206C};
 static u16 idle_q[256];
 static volatile u32 idle_head, idle_tail;
-static u32 idle_sent;
-static void voice_idle(u32 handle) {
-    if (!(AREG(0x1504) & 0x8000)) return;
-    if (idle_tail - idle_head < 256) idle_q[idle_tail++ & 255] = (u16)handle;
-}
+static int list_walk = -1;   /* XR_APU_LISTWALK=1: find idle voices by walking the lists every frame */
 static u32 vp_methods, vp_counts[0x4000];
 
 /* ---- the voice processor. A voice (handle 0…255) has a 128-byte record in memory (VPVADDR, 0x202C)
@@ -67,8 +74,8 @@ static void list_done(u32 h, u32 list) {
     u32 base = AREG(0x115C);
     if (base) {
         volatile u8 *n = (volatile u8 *)ram(base + (2 + h * 4 + list) * 16);
-        n[14] = 0;
-        n[15] = 1;
+        n[14] = 1;   /* envelope state (xemu sets 1 too) */
+        n[15] = 1;   /* done, success */
         notifies++;
     }
     lists_done++;
@@ -95,15 +102,35 @@ static void vp_method(u32 m, u32 v) {
             return;
         }
     switch (m) {
+    case 0x120: AREG(0x1118) = v; break;            /* SET_ANTECEDENT_VOICE: FEAV, list (bits 16-17) or voice */
     case 0x124:                                     /* VOICE_ON: active (state bit 21) */
         vc = &voices[v & 0xFF];
         vc->on = 1; vc->paused = 0; vc->cur = 0; vc->seg = vc->pos = vc->list_pos = 0; vc->frac = 0;
-        if ((r = voice_rec(v))) r[0x54 / 4] = (r[0x54 / 4] & ~0x00140000u) | 0x00200000u;
+        idle_told[(v & 0xFFFF) / 8] &= (u8)~(1u << (v & 7));
+        if ((r = voice_rec(v))) {
+            r[0x54 / 4] = (r[0x54 / 4] & ~0x00140000u) | 0x00200000u;
+            /* onto a list: at the top of the one FEAV names, or after its antecedent voice (as xemu) */
+            u32 feav = AREG(0x1118), lst = (feav >> 16) & 3, h = v & 0xFFFF;
+            if (lst) {
+                u32 top = list_top[lst - 1];
+                r[0x7C / 4] = (r[0x7C / 4] & 0xFFFF0000u) | (AREG(top) & 0xFFFF);
+                AREG(top) = h;
+            } else if ((feav & 0xFFFF) != 0xFFFF) {
+                volatile u32 *a = voice_rec(feav & 0xFFFF);
+                if (a) {
+                    r[0x7C / 4] = (r[0x7C / 4] & 0xFFFF0000u) | (a[0x7C / 4] & 0xFFFF);
+                    a[0x7C / 4] = (a[0x7C / 4] & 0xFFFF0000u) | h;
+                }
+            }
+        }
         break;
-    case 0x128: case 0x12C:                         /* VOICE_OFF, VOICE_RELEASE */
+    case 0x128: case 0x12C:                         /* VOICE_OFF, VOICE_RELEASE (no envelopes yet: off now) */
         voices[v & 0xFF].on = 0;
         if ((r = voice_rec(v))) r[0x54 / 4] &= ~0x00340000u;
-        voice_idle(v & 0xFFFF);
+        if ((AREG(0x1504) & 0x8000) && idle_tail - idle_head < 256) idle_q[idle_tail++ & 255] = (u16)(v & 0xFFFF);
+        /* as xemu's voice_off: the voice's notifier says done (a stream's: the list it was playing) */
+        list_done(v & 0xFF, voice_is_stream(v) ? (voices[v & 0xFF].cur & 1) : 0);
+        lists_done--;
         break;
     case 0x140:                                     /* VOICE_PAUSE: bit 18 pauses, clear resumes */
         voices[v & 0xFF].paused = (v >> 18) & 1;
@@ -389,6 +416,7 @@ void apu_write(u32 off, u32 old) {
     u32 v = AREG(off);
     if (trace < 0) trace = getenv("XR_TRACE_APU") ? atoi(getenv("XR_TRACE_APU")) : 0;
     if (off == 0x1000) { AREG(0x1000) = old & ~v; return; }          /* interrupt status: write 1 to clear */
+    if (off == 0x1100 && getenv("XR_TRACE_FECTL")) rt_log("apu: FECTL %08X -> %08X", old, v);
     if (off == 0x1100 && !(v & 0xE0) && (v & 0xF00) == 0xF00)        /* front end running again: trap over */
         AREG(0x1100) = v & ~0xF00u;
     if (off >= 0x20000 && off < 0x30000) {                            /* voice processor methods */
@@ -446,8 +474,7 @@ void apu_summary(void) {
     rt_log("apu: %u scatter-gather pages set (entry 0 = %08X, 1 = %08X)", nsge, sge[0], sge[1]);
     rt_log("apu: %u frames of sound mixed, %u played (%u dropped), %u voices audible at the end%s", frames_mixed, ring_out, dropped, voices_heard,
            player ? "" : " (no player)");
-    rt_log("apu: %u voice-idle traps delivered, %u waiting; %u stream lists played, %u notifiers written", idle_sent,
-           idle_tail - idle_head, lists_done, notifies);
+    rt_log("apu: %u voice-idle traps delivered; %u stream lists played, %u notifiers written", idle_sent, lists_done, notifies);
 }
 
 /* ---- the audio interrupt (IRQ 5): front-end traps (a voice went idle: bit 4) and notifiers (bit 6).
@@ -455,7 +482,15 @@ void apu_summary(void) {
 static void raise_irq(KThreadInfo *t) {
     u8 old = *(u8 *)(t->kpcr + 0x24);
     *(u8 *)(t->kpcr + 0x24) = 0x1C - 5;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    KThreadInfo *was = cpu_owner_info;
     cpu_take();
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    if (ms > 50 && getenv("XR_TRACE_FECTL"))
+        rt_log("apu: interrupt waited %.0f ms for the CPU (status %08X); thread %d had it, in call %d from %08X, last seen at %08X", ms, AREG(0x1000),
+               was ? (int)was->id : -1, was ? was->in_call : -2, was ? was->call_from : 0, was ? was->last_eip : 0);
     kernel_interrupt(0x35);
     cpu_give();
     *(u8 *)(t->kpcr + 0x24) = old;
@@ -493,15 +528,32 @@ void *apu_thread(void *arg) {
         if (!(ien & 1)) continue;
         u32 bits = 0;
         /* a front-end trap waiting, and the front end free to take it */
-        if (idle_head != idle_tail && !(AREG(0x1100) & 0xF00) && (ien & 0x10) && !(AREG(0x1000) & 0x10)) {
-            u32 h = idle_q[idle_head++ & 255];
+        u32 h = 0xFFFF;
+        if (list_walk < 0) list_walk = getenv("XR_APU_LISTWALK") ? atoi(getenv("XR_APU_LISTWALK")) : 0;
+        int fe_free = (AREG(0x1504) & 0x8000) && !(AREG(0x1100) & 0xF00) && (ien & 0x10) && !(AREG(0x1000) & 0x10);
+        /* a voice turned off: reported once, if it is still off (not started again meanwhile) */
+        while (fe_free && !list_walk && h == 0xFFFF && idle_head != idle_tail) {
+            u32 x = idle_q[idle_head++ & 255];
+            volatile u32 *r = voice_rec(x);
+            if (r && !(r[0x54 / 4] & 0x00200000u) && !(idle_told[x / 8] & (1u << (x & 7)))) h = x;
+        }
+        if (fe_free && list_walk)
+            for (int l = 0; l < 3 && h == 0xFFFF; l++)
+                for (u32 x = AREG(list_top[l]) & 0xFFFF, k = 0; x != 0xFFFF && k < 256; k++) {
+                    volatile u32 *r = voice_rec(x);
+                    if (!r) break;
+                    if (!(r[0x54 / 4] & 0x00200000u) && !(idle_told[x / 8] & (1u << (x & 7)))) { h = x; break; }
+                    x = r[0x7C / 4] & 0xFFFF;
+                }
+        if (h != 0xFFFF) {
+            idle_told[h / 8] |= (u8)(1u << (h & 7));
             AREG(0x1300) = 0x8000;
             AREG(0x1304) = h;
             AREG(0x1100) = (AREG(0x1100) & ~0xE0u) | 0xF00 | 0x80;   /* reason: requested; front end halted */
             bits |= 0x10;
             if (idle_sent++ < 4) rt_log("apu: voice %u is idle", h);
         }
-        if (notify_pending && (ien & 0x40)) { notify_pending = 0; bits |= 0x40; }
+        if (notify_pending && (ien & 0x60)) { notify_pending = 0; bits |= ien & 0x60; }   /* FENINTSTS, FEVINTSTS */
         if (!bits) continue;
         AREG(0x1000) |= bits | 1;
         if (raised++ == 0) rt_log("apu: first audio interrupt (enabled %08X)", ien);

@@ -27,7 +27,12 @@
 #include <ucontext.h>
 #include <unistd.h>
 static int tsc_trap = -1;   /* RDTSC traps on game threads (see tsc_emulate) */
-static u32 tsc_reads;
+static __thread volatile int slice_due;   /* the time slice ended while the thread was in our code */
+static __thread int cpu_depth;
+static volatile int cpu_waiting;
+void cpu_give(void);
+void cpu_take(void);
+static u32 tsc_reads, slice_yields;
 
 Xbe xbe;
 const char *game_path = "";
@@ -225,7 +230,7 @@ void finish(const char *status, const char *detail) {
             gpu_summary();
             apu_summary();
             usb_summary();
-            if (tsc_trap > 0) rt_log("cpu: %u time stamp counter reads by the game, answered at 733 MHz", tsc_reads);
+            if (tsc_trap > 0) rt_log("cpu: %u time stamp counter reads by the game, answered at 733 MHz; %u time slices taken up on the way back from our code", tsc_reads, slice_yields);
             kernel_memory_summary();
             for (int i = 0; i < n_threads && i < 64; i++) {
                 KThreadInfo *t = all_threads[i];
@@ -530,7 +535,15 @@ static int tsc_emulate(ucontext_t *uc) {
     if (len == 3) g[REG_ECX] = 0;
     g[REG_EIP] += len;
     tsc_reads++;
+    /* a game spinning on the counter is nearly always in here when its time slice ends; it lets the
+     * others run on its way back to the game instead (else it could keep the CPU for seconds) */
+    slice_point();
     return 1;
+}
+/* a safe point on the way back to game code (end of a kernel call, an emulated instruction): if the
+ * time slice ended while the thread was in our code, let the others run now */
+void slice_point(void) {
+    if (slice_due && cpu_depth == 1 && cpu_waiting) { slice_due = 0; slice_yields++; int e = errno; cpu_give(); cpu_take(); errno = e; }
 }
 static void tsc_back_on_trap(u32 eip) {   /* game code again: trap its reads again */
     if (tsc_host && eip < 0xC0000000u) { prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0); tsc_host = 0; }
@@ -598,10 +611,9 @@ static void on_sample(int sig, siginfo_t *si, void *ctx) {
 static pthread_mutex_t cpu_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cpu_c = PTHREAD_COND_INITIALIZER;
 static u32 cpu_next, cpu_serving;
-static volatile int cpu_waiting;
+KThreadInfo *volatile cpu_owner_info;   /* which thread has the CPU (for reports) */
 static pthread_t cpu_owner;
 static volatile int cpu_owned;
-static __thread int cpu_depth;
 void cpu_take(void) { cpu_take_working(NULL); }
 /* the same, doing `work` every 200 µs while waiting (the GPU keeps taking commands meanwhile) */
 void cpu_take_working(void (*work)(void)) {
@@ -622,6 +634,7 @@ void cpu_take_working(void (*work)(void)) {
         }
     }
     cpu_waiting--;
+    cpu_owner_info = cur_thread;
     cpu_owner = pthread_self();
     cpu_owned = 1;
     pthread_mutex_unlock(&cpu_m);
@@ -640,7 +653,10 @@ static void on_slice(int sig, siginfo_t *si, void *ctx) {
     ucontext_t *uc = ctx;
     u32 eip = uc->uc_mcontext.gregs[REG_EIP];
     tsc_back_on_trap(eip);
+    if (eip >= 0xC0000000u && cpu_depth == 1 && cpu_waiting) slice_due = 1;   /* taken up on the way back (tsc_emulate) */
+    if (getenv("XR_TRACE_SLICE")) { static int n; if (n++ % atoi(getenv("XR_TRACE_SLICE")) == 0) rt_log("slice: thread %d eip %08X depth %d waiting %d call %d from %08X", cur_thread ? (int)cur_thread->id : -1, eip, cpu_depth, cpu_waiting, cur_thread ? cur_thread->in_call : -2, cur_thread ? cur_thread->call_from : 0); }
     if (eip >= 0xC0000000u || cpu_depth != 1 || !cpu_waiting) return;
+    slice_due = 0;
     int saved = errno;
     cpu_give();
     cpu_take();
@@ -656,6 +672,19 @@ static void *watchdog(void *arg) {
             slice = 0;
             pthread_mutex_lock(&cpu_m);
             if (cpu_owned && cpu_waiting) pthread_kill(cpu_owner, SIGUSR2);
+            {   /* XR_TRACE_HOLD: a thread that keeps the CPU from others for half a second or more */
+                static u32 last_serving, held;
+                static int on = -1;
+                if (on < 0) on = getenv("XR_TRACE_HOLD") != NULL;
+                if (on && cpu_owned && cpu_waiting && cpu_serving == last_serving) {
+                    if (++held == 80) {
+                        KThreadInfo *o = cpu_owner_info;
+                        rt_log("cpu: thread %d has kept the CPU %u ms with %d waiting (in call %d from %08X, last seen at %08X)", o ? (int)o->id : -1,
+                               held * 6, cpu_waiting, o ? o->in_call : -2, o ? o->call_from : 0, o ? o->last_eip : 0);
+                    }
+                } else held = 0;
+                last_serving = cpu_serving;
+            }
             pthread_mutex_unlock(&cpu_m);
         }
         static int turn;

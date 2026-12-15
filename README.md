@@ -151,7 +151,8 @@ project; where it follows xemu's code the file says so, see License) runs that c
 
 Status (45-second runs): all 8 test games run without crashing, also six JSRFs at once. Halo shows its main menu (and with the gamepad goes on through profile, difficulty and into its first level's opening cutscene, drawn in 3D), Black its
 title screen (Start takes it on through the hard disk check, the opening credits and the next
-movie to its main menu, about 3 minutes in; that movie's scan lines are in the movie itself), 007 its legal screen, Close Combat its title background, JSRF its intro logos, Army
+movie to its main menu, about 3 minutes in; that movie's scan lines are in the movie itself), 007 its legal screen, Close Combat its title background, JSRF its intro logos (and with the gamepad, past the anti-graffiti notice into its opening
+cutscene in 3D, drawn with its cel-shading ramps; the colours may still be off), Army
 Men its intro movie and loading screen, Forza its intro movie, Corvette its legal screens (its TDK
 movie stays black; with the gamepad it goes through its menus, shows the car on the colour screen,
 and races). Corvette's TDK movie needs looking at. Halo, Army Men, 007, Corvette and Close Combat make sound. Next: getting into
@@ -175,7 +176,11 @@ thread and list likely callers; `XR_TRACE_EVENT=addr` logs who sets and waits on
 `XR_TRACE_TIMER=1` timers set, cancelled and fired, `XR_TRACE_WAIT=1` waits of 50 ms or more that
 time out, `XR_TRACE_HOLD=1` a thread keeping the CPU from others for half a second,
 `XR_TRACE_SLICE=n` every n-th time slice, and `XR_TRACE_FECTL=1` the audio front end's control
-register and late audio interrupts.
+register and late audio interrupts. For drawing: `XR_SNAP_EVERY=n` keeps every n-th saved frame
+(`<frame>.NNN.ppm`) to see a game's progress, `XR_SHOW_REG=n` draws one combiner register instead of
+the result (4 diffuse, 5 specular, 8–11 textures, 12 spare 0), `XR_SKIP_DRAW=shader:src:dst` (hex, `*`
+for any) leaves out draws with that texture shader and blend, and `XR_TRACE_DIFFUSE=n` logs every
+n-th triangle's vertex colours and setup.
 
 ## Build
 

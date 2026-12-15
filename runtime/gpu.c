@@ -531,6 +531,16 @@ void gpu_save_frame(void) {
     fclose(f);
     rename(tmp, frame_path);
     frames_saved++;
+    {   /* XR_SNAP_EVERY=seconds: also keep a copy every so often (<frame>.<second>.ppm), to see progress */
+        static int every = -1;
+        if (every < 0) every = getenv("XR_SNAP_EVERY") ? atoi(getenv("XR_SNAP_EVERY")) : 0;
+        if (every > 0 && frames_saved % every == 0) {
+            char keep[640];
+            snprintf(keep, sizeof keep, "%s.%03u.ppm", frame_path, frames_saved);
+            FILE *k = fopen(keep, "wb");
+            if (k) { fprintf(k, "P6\n%u %u\n255\n", w, h); fwrite(pic, 3, w * h, k); fclose(k); }
+        }
+    }
 }
 
 /* --live file: the studio shows the game as it plays. 16 bytes "XRLV", sequence (odd while being

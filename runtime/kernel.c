@@ -570,6 +570,11 @@ K(KeDelayExecutionThread) {
     return ST_OK;
 }
 K(KeStallExecutionProcessor) { usleep(a[0]); return 0; }
+/* the file system cache's size in pages: we have none of our own (the host caches files), so the
+ * size is only remembered for FscGetCacheSize */
+static u32 fsc_pages = 16;
+K(FscSetCacheSize) { fsc_pages = a[0]; return 0; }
+K(FscGetCacheSize) { (void)a; return fsc_pages; }
 K(NtYieldExecution) { UNUSED; cpu_give(); sched_yield(); cpu_take(); return ST_OK; }
 K(KeTickCountUpdate) { UNUSED; return 0; }
 
@@ -1733,7 +1738,7 @@ void kernel_init(void) {
     R(DbgPrint); R(RtlSprintf); R(RtlSnprintf); R(RtlVsprintf); R(RtlVsnprintf); R(DbgBreakPoint);
     R(KeBugCheck); R(KeBugCheckEx); R(HalReturnToFirmware); R(RtlRaiseException);
     R(KeQueryPerformanceCounter); R(KeQueryPerformanceFrequency); R(KeQuerySystemTime);
-    R(KeQueryInterruptTime); R(KeDelayExecutionThread); R(KeStallExecutionProcessor); R(NtYieldExecution);
+    R(KeQueryInterruptTime); R(KeDelayExecutionThread); R(KeStallExecutionProcessor); R(FscSetCacheSize); R(FscGetCacheSize); R(NtYieldExecution);
     R(KeGetCurrentIrql); R(KeRaiseIrqlToDpcLevel); R(KeRaiseIrqlToSynchLevel); R(KfRaiseIrql); R(KfLowerIrql); R(KeGetCurrentThread);
     R(ExAllocatePool); R(ExAllocatePoolWithTag); R(ExFreePool); R(ExQueryPoolBlockSize);
     R(MmAllocateContiguousMemory); R(MmAllocateContiguousMemoryEx); R(MmFreeContiguousMemory); R(MmPersistContiguousMemory);

@@ -322,9 +322,14 @@ static void tex_setup(void) {
             t->on = 0;
         }
         if (t->w <= 0 || t->h <= 0 || t->w > 4096 || t->h > 4096) t->on = 0;
-        if (getenv("XR_TRACE_TEX")) { static u32 seen[64]; static int ns; u32 key = (u32)t->fmt << 24 ^ (u32)t->w << 12 ^ (u32)t->h ^ t->base * 7; int k;
+        if (getenv("XR_TRACE_TEX")) { static u32 seen[512]; static int ns; u32 key = (u32)t->fmt << 24 ^ (u32)t->w << 12 ^ (u32)t->h ^ t->base * 7; int k;
             for (k = 0; k < ns && seen[k] != key; k++) ;
-            if (k == ns && ns < 64) { seen[ns++] = key; rt_log("nv2a: texture %d: format %02X %dx%d %s pitch %u at %08X", i, t->fmt, t->w, t->h, t->swz ? "swizzled" : "linear", t->pitch, t->base); } }
+            if (k == ns && ns < 512) { seen[ns++] = key; rt_log("nv2a: texture %d: format %02X %dx%d %s pitch %u at %08X", i, t->fmt, t->w, t->h, t->swz ? "swizzled" : "linear", t->pitch, t->base);
+                if (t->fmt == 0x06 && t->w <= 256) {   /* small 32-bit textures (colour ramps): the first texels as stored */
+                    const u32 *px = (const u32 *)ram(t->base); char b[400]; int o = 0;
+                    for (int q = 0; q < 12 && q < t->w * t->h; q++) o += snprintf(b + o, sizeof b - o, " %08X", px[q]);
+                    rt_log("nv2a:   first texels:%s", b);
+                } } }
         t->norm = t->swz || dxt;
         if (t->on && t->swz) {
             static u32 tabs[4][2][4096], tw[4], th[4];
@@ -728,6 +733,11 @@ static void raster_one(const PixState *ps, const Vtx *a, const Vtx *b, const Vtx
                 }
                 r[12][3] = r[8][3];                               /* spare 0's alpha starts as texture 0's */
                 combine(ps, r, s);
+                {   /* XR_SHOW_REG=n: draw one combiner register instead (4 diffuse, 5 specular, 8-11 textures) */
+                    static int show = -2;
+                    if (show == -2) show = getenv("XR_SHOW_REG") ? atoi(getenv("XR_SHOW_REG")) : -1;
+                    if (show >= 0 && show < 16) for (int k = 0; k < 3; k++) s[k] = clampf(r[show][k]);
+                }
             } else {
             for (int k = 0; k < 4; k++) s[k] = clampf((g0[k] + gx[k] * px + gy[k] * py) * iq);
             if (t0) {
@@ -851,9 +861,27 @@ static void enqueue(const Vtx *a, const Vtx *b, const Vtx *c) {
     if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && isfinite(x2) && isfinite(y2))) { rej_nan++; return; }
     float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
     if (fabsf(area) < 1e-6f) { rej_area++; return; }
+    {   /* XR_SKIP_DRAW=shader:blendsrc:blenddst (hex, * for any): leave such draws out, to find which one
+         * does something to the picture */
+        static int on = -1; static u32 sp, bs, bd, any;
+        if (on < 0) { const char *e = getenv("XR_SKIP_DRAW"); on = 0;
+            if (e) { char a1[16], a2[16], a3[16]; if (sscanf(e, "%15[^:]:%15[^:]:%15s", a1, a2, a3) == 3) { on = 1;
+                if (*a1 == '*') any |= 1; else sp = strtoul(a1, 0, 16);
+                if (*a2 == '*') any |= 2; else bs = strtoul(a2, 0, 16);
+                if (*a3 == '*') any |= 4; else bd = strtoul(a3, 0, 16); } } }
+        if (on && ((any & 1) || shader_prog == sp) && ((any & 2) || (blend_on && blend_src == bs)) && ((any & 4) || (blend_on && blend_dst == bd))) return;
+    }
     if (mx3(x0, x1, x2) < (float)tgt.x0 || mn3(x0, x1, x2) > (float)(tgt.x0 + tgt.w) ||
         mx3(y0, y1, y2) < (float)tgt.y0 || mn3(y0, y1, y2) > (float)(tgt.y0 + tgt.h)) { rej_off++; return; }
     tris++;
+    {   /* XR_TRACE_DIFFUSE=n: every n-th triangle's first vertex colours and screen size, with its setup */
+        static int every = -1;
+        if (every < 0) every = getenv("XR_TRACE_DIFFUSE") ? atoi(getenv("XR_TRACE_DIFFUSE")) : 0;
+        if (every > 0 && tris % (u32)every == 0)
+            rt_log("nv2a: tri area %.0f shader %08X blend %u %X/%X tex0 %02X tex1 %02X: diffuse %.2f %.2f %.2f %.2f specular %.2f %.2f %.2f, tex1 uv %.2f %.2f",
+                   fabsf(area) / 2, shader_prog, blend_on, blend_src, blend_dst, tex[0].on ? tex[0].fmt : 0xFF, tex[1].on ? tex[1].fmt : 0xFF,
+                   a->col[0], a->col[1], a->col[2], a->col[3], a->spec[0], a->spec[1], a->spec[2], a->tex[1][0], a->tex[1][1]);
+    }
     if (!queue) { queue = malloc(sizeof(Tri) * QTRIS); states = malloc(sizeof(PixState) * QSTATES); }
     if (nq == QTRIS || (cur_state < 0 && nstates == QSTATES)) nv2a_flush();
     if (cur_state < 0) {
@@ -864,9 +892,9 @@ static void enqueue(const Vtx *a, const Vtx *b, const Vtx *c) {
         ps->blend_on = blend_on; ps->blend_src = blend_src; ps->blend_dst = blend_dst; ps->blend_col = blend_col;
         ps->blend_eq = blend_eq; ps->color_mask = color_mask;
         ps->comb = comb_seen && (comb_ctl & 0xFF);
-        if (getenv("XR_TRACE_COMB")) { static u32 seen[64]; static int ns; u32 key = comb_ctl * 31 + shader_prog * 7 + fin0 * 13 + fin1 * 17 + cc_in[0] * 3 + cc_out[0] * 5 + ca_in[0] * 11 + (tex[0].on ? tex[0].fmt : 0xFF) * 19 + tgt.base * 41 + tgt.w * 43 + blend_on * 23 + blend_src * 29 + blend_dst * 37; int k;
+        if (getenv("XR_TRACE_COMB")) { static u32 seen[512]; static int ns; u32 key = comb_ctl * 31 + shader_prog * 7 + fin0 * 13 + fin1 * 17 + cc_in[0] * 3 + cc_out[0] * 5 + ca_in[0] * 11 + (tex[0].on ? tex[0].fmt : 0xFF) * 19 + tgt.base * 41 + tgt.w * 43 + blend_on * 23 + blend_src * 29 + blend_dst * 37; int k;
             for (k = 0; k < ns && seen[k] != key; k++) ;
-            if (k == ns && ns < 64) { seen[ns++] = key;
+            if (k == ns && ns < 512) { seen[ns++] = key;
             rt_log("nv2a: draw state: blend %u (%X %X eq %X), alpha test %u, target %08X %ux%u bpp %u%s, tex0 format %02X at %08X %dx%d", blend_on, blend_src, blend_dst, blend_eq, alpha_test, tgt.base, tgt.w, tgt.h, tgt.bpp, tgt.swizzled ? " swizzled" : "", tex[0].on ? tex[0].fmt : 0xFF, tex[0].base, tex[0].w, tex[0].h);
             rt_log("nv2a: combiners: control %08X, shader %08X, final %08X %08X, consts %08X %08X tex0 %d", comb_ctl, shader_prog, fin0, fin1, fin_c[0], fin_c[1], tex[0].on);
             for (u32 st = 0; st < (comb_ctl & 0xFF) && st < 8; st++)

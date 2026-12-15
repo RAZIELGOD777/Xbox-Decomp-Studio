@@ -114,6 +114,7 @@ void nv2a_frame(void);
 void nv2a_flush(void);      /* draw the queued triangles now */      /* a frame is done: decoded textures are thrown away */
 extern const char *frame_path, *live_path;   /* --frame: where the picture goes; --live: the studio's live view */
 void kernel_interrupt(u32 vector);
+void kernel_call_soon(u32 fn, u32 arg);   /* a game routine(arg), run on the DPC thread */
 /* ---- USB (usb.c): the host controller and a gamepad */
 extern volatile u32 *usbr;
 extern const char *input_path;

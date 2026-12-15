@@ -38,7 +38,8 @@ u32 tick_ms(void) {
 static u64 since_boot_100ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (u64)(t.tv_sec - boot.tv_sec) * 10000000ull + (u64)(t.tv_nsec - boot.tv_nsec) / 100;
+    /* the nanoseconds part can be below boot's: take the difference signed, in one go */
+    return (u64)(((i64)(t.tv_sec - boot.tv_sec) * 1000000000ll + (t.tv_nsec - boot.tv_nsec)) / 100);
 }
 #define PERF_FREQ 733333333ull
 u64 perf_counter(void) { return since_boot_100ns() * (PERF_FREQ / 1000000) / 10; }
@@ -1038,6 +1039,14 @@ K(NtCreateTimer) { u32 o = A(guest_alloc(40, 16, 0)); obj_init(o, a[2] ? D_SYNC_
 K(NtSetTimerEx) { u32 o = handle_obj(a[0]); if (!o) return ST_INVALID_HANDLE; set_timer(o, U32(a[1]), U32(a[1] + 4), a[6], 0); if (a[7]) U32(a[7]) = 0; return ST_OK; }
 K(NtCancelTimer) { u32 o = handle_obj(a[0]); if (!o) return ST_INVALID_HANDLE; u32 b[1] = {o}; k_KeCancelTimer(b); if (a[1]) U32(a[1]) = 0; return ST_OK; }
 
+/* calls the GPU asks for (Direct3D push-buffer callbacks), run like DPCs */
+static u32 cq[256][2], cq_head, cq_tail, cq_calls;
+void kernel_call_soon(u32 fn, u32 arg) {
+    pthread_mutex_lock(&big);
+    if (cq_tail - cq_head < 256) { cq[cq_tail % 256][0] = fn; cq[cq_tail % 256][1] = arg; cq_tail++; }
+    pthread_cond_broadcast(&dq_wake);
+    pthread_mutex_unlock(&big);
+}
 static void *dpc_thread(void *arg) {
     (void)arg;
     KThreadInfo *t = calloc(1, sizeof *t);
@@ -1064,6 +1073,14 @@ static void *dpc_thread(void *arg) {
             u32 fn = U32(d.dpc + 0x0C), ctx = U32(d.dpc + 0x10);
             pthread_mutex_unlock(&big);
             if (fn) { cpu_take(); ((void(STDCALL *)(u32, u32, u32, u32))P(fn))(d.dpc, ctx, d.a1, d.a2); cpu_give(); }
+            pthread_mutex_lock(&big);
+        }
+        while (cq_head != cq_tail) {
+            u32 fn = cq[cq_head % 256][0], x = cq[cq_head % 256][1];
+            cq_head++;
+            cq_calls++;
+            pthread_mutex_unlock(&big);
+            cpu_take(); call_guest3(fn, x, 0, 0); cpu_give();
             pthread_mutex_lock(&big);
         }
         struct timespec ts;

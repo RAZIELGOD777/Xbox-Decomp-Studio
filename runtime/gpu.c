@@ -121,7 +121,7 @@ static void clear_surface(u32 flags) {
  * data in the TRAPPED registers and raises its error/notify interrupt; the driver's interrupt
  * handler acts on it and clears the interrupt, and only then does the command stream go on. */
 static volatile int nop_wait;
-static u32 reports;
+static u32 reports, callbacks;
 static u64 now_ns(void);
 static void software_method(int sc, u32 m, u32 v) {
     REG(0x400704) = (m & 0x1FFC) | ((u32)sc << 16);   /* NV_PGRAPH_TRAPPED_ADDR (channel 0) */
@@ -255,7 +255,13 @@ static void method(int sc, u32 m, u32 v) {
         }
         break;
     case 0x1D70: nv2a_flush(); *ram(dma_base(ctx_dma[(0x1A4 - 0x180) / 4]) + sema_off) = v; semas++; break;   /* BACK_END_WRITE_SEMAPHORE_RELEASE */
-    case 0x0100: if (v && swmethods()) { nv2a_flush(); software_method(sc, m, v); } break;   /* NO_OPERATION */
+    case 0x0100:   /* NO_OPERATION */
+        if (v && swmethods()) { nv2a_flush(); software_method(sc, m, v); }
+        /* without software methods: Direct3D's push-buffer callback (InsertCallback) still has to run.
+         * It is a NOP with 6 (read) or 7 (write) after the routine in 0x1D8C and its argument in 0x1D90;
+         * the commands before it are done, so the routine runs now (as the driver's DPC would) */
+        else if ((v == 6 || v == 7) && clear_z >= xbe.base && clear_z < xbe.base + xbe.image_size) { nv2a_flush(); kernel_call_soon(clear_z, clear_color); callbacks++; }
+        break;
     case 0x17D0: {                                                  /* GET_REPORT: type << 24 | offset */
         nv2a_flush();
         /* a report: 64-bit timestamp, the value (pixels that passed the depth test: none, since
@@ -567,8 +573,8 @@ void gpu_summary(void) {
            nop_wait ? " (waiting on a software method)" : "", REG(0x400100), REG(0x100), (REG(0x100410) >> 16) & 1);
     nv2a_summary();
     rt_log("gpu: %u command words, %u semaphores, %u flips, %u vblanks, %u odd commands", words, semas, flips, vblanks, odd_cmds);
-    rt_log("gpu: %u reports written, interrupt handler called %u times, %u overlay (movie) frames, %u write-back flushes; %.1f s on commands, %.1f s in the interrupt handler",
-           reports, isr_calls, overlay_frames, wbc_flushes, t_fifo / 1e9, t_isr / 1e9);
+    rt_log("gpu: %u reports written, %u push-buffer callbacks, interrupt handler called %u times, %u overlay (movie) frames, %u write-back flushes; %.1f s on commands, %.1f s in the interrupt handler",
+           reports, callbacks, isr_calls, overlay_frames, wbc_flushes, t_fifo / 1e9, t_isr / 1e9);
     rt_log("gpu: %u clears; display at %08X (format %u, pitch %u); last frame %08X %ux%u pitch %u", clears,
            REG(0x600800) ? REG(0x600800) : disp_fb, disp_format, disp_pitch, done_fb, done_w, done_h, done_pitch);
     if (nsema_seen) {

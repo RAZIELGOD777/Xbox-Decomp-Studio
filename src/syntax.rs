@@ -26,7 +26,41 @@ fn fmt(color: Color32) -> TextFormat {
     }
 }
 
+const CPP_KEYWORDS: &[&str] = &[
+    "if", "else", "for", "while", "do", "switch", "case", "default", "break", "continue",
+    "return", "goto", "sizeof", "struct", "union", "enum", "typedef", "static", "extern",
+    "const", "volatile", "inline", "register", "class", "namespace", "template", "typename",
+    "public", "private", "protected", "virtual", "new", "delete", "this", "nullptr", "using",
+    "static_cast", "reinterpret_cast", "const_cast", "auto", "constexpr", "noexcept", "operator",
+];
+
+const RUST_KEYWORDS: &[&str] = &[
+    "fn", "let", "mut", "if", "else", "loop", "while", "for", "in", "match", "return", "break",
+    "continue", "as", "pub", "unsafe", "extern", "static", "const", "struct", "enum", "type",
+    "impl", "use", "mod", "crate", "self", "Self", "super", "where", "ref", "move", "true", "false",
+];
+
+const RUST_TYPES: &[&str] = &[
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+    "f32", "f64", "bool", "char", "str", "Option", "Some", "None", "c_int", "c_uint", "c_char",
+    "c_uchar", "c_short", "c_ushort", "c_long", "c_ulong", "c_void", "c_float", "c_double",
+    "uint32_t", "uint64_t", "uint16_t", "uint8_t", "int32_t", "int64_t",
+];
+
 pub fn highlight_c_code(code: &str) -> LayoutJob {
+    highlight_with(code, C_KEYWORDS, C_TYPES, false)
+}
+
+pub fn highlight_cpp(code: &str) -> LayoutJob {
+    highlight_with(code, CPP_KEYWORDS, C_TYPES, false)
+}
+
+pub fn highlight_rust(code: &str) -> LayoutJob {
+    highlight_with(code, RUST_KEYWORDS, RUST_TYPES, true)
+}
+
+/// keywords, types and Ghidra's own type names coloured; `rust`: `'a` is a lifetime, not a character
+fn highlight_with(code: &str, keywords: &[&str], types: &[&str], rust: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
     let c_default = Color32::from_rgb(0xE2, 0xE8, 0xF0);
     let c_kw = Color32::from_rgb(0xFF, 0x7B, 0x9C);
@@ -60,6 +94,14 @@ pub fn highlight_c_code(code: &str) -> LayoutJob {
             }
             i = (i + 2).min(n);
             job.append(&code[start..i], 0.0, fmt(c_comment));
+            continue;
+        }
+        // Rust lifetime ('a, 'static): not a character literal
+        if rust && bytes[i] == b'\'' && i + 2 < n && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') && bytes[i + 2] != b'\'' {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+            job.append(&code[start..i], 0.0, fmt(c_kw));
             continue;
         }
         // String / char literal
@@ -105,9 +147,9 @@ pub fn highlight_c_code(code: &str) -> LayoutJob {
                 i += 1;
             }
             let word = &code[start..i];
-            let color = if C_KEYWORDS.contains(&word) {
+            let color = if keywords.contains(&word) {
                 c_kw
-            } else if C_TYPES.contains(&word) {
+            } else if types.contains(&word) {
                 c_type
             } else if GHIDRA_TYPES.contains(&word) {
                 c_ghidra

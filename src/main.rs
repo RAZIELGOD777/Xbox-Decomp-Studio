@@ -110,6 +110,24 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // --convert <project dir> <function> cpp|rust: one function's C as C++ or Rust, printed
+    if let Some((i, dir)) = arg_after(&args, "--convert") {
+        let name = args.get(i + 2).cloned().unwrap_or_default();
+        let to = args.get(i + 3).map(|s| s.as_str()).unwrap_or("cpp");
+        let r = if to == "rust" {
+            rust::rust_one(&dir, &name)
+        } else {
+            builder::convert_one(&dir, builder::Lang::Cpp, &name).map(|o| match o.error {
+                None => o.code,
+                Some(e) => { eprintln!("g++ does not compile it yet:\n{}", e.trim()); o.code }
+            })
+        };
+        match r {
+            Ok(t) => { print!("{}", t); std::process::exit(0) }
+            Err(e) => { eprintln!("{}", e); std::process::exit(1) }
+        }
+    }
+
     // --play <game> [seconds]: run the game on the native runtime and print its report
     if let Some((i, g)) = arg_after(&args, "--play") {
         let s = config::Settings::load();

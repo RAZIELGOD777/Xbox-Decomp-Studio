@@ -33,8 +33,12 @@ const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB8, 0x30);
 #[derive(Clone, Copy, PartialEq)]
 enum Page { Library, Game, Files, Code, Strings, Hex, Build, Pipeline, Settings }
 
-#[derive(Clone, Copy, PartialEq)]
-enum CodeTab { C, Asm }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CodeTab { C, Cpp, Rust, Asm }
+
+/// one function converted from C (the Code page's C to C++ / C to Rust): its code, and the
+/// compiler's complaint if it does not compile yet; or why it could not be converted
+type Converted = Result<(String, Option<String>), String>;
 
 fn bold(t: impl Into<String>, size: f32) -> RichText {
     RichText::new(t.into()).size(size).family(egui::FontFamily::Name("bold".into()))
@@ -195,6 +199,10 @@ pub struct App {
     names_rx: Option<(u32, std::sync::mpsc::Receiver<Result<usize, String>>)>,
     /// working out the open project's source files
     sources_rx: Option<(PathBuf, std::sync::mpsc::Receiver<Result<crate::sources::Sources, String>>)>,
+    /// functions converted to C++ or Rust, by project, function and language
+    conv: HashMap<(PathBuf, String, CodeTab), Converted>,
+    /// the conversion running now
+    conv_rx: Option<((PathBuf, String, CodeTab), Receiver<Converted>)>,
     play_secs: u32,
     play_cancel: Arc<AtomicBool>,
 }
@@ -212,7 +220,7 @@ impl App {
             strsym: None, str_filter: String::new(), str_symbols: false,
             hex: None, hex_section: None, hex_goto: String::new(), hex_scroll: None,
             notes: Default::default(), note_draft: String::new(), note_for: None, toast: None, lang: Lang::C,
-            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), names_rx: None, sources_rx: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
+            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), names_rx: None, sources_rx: None, conv: HashMap::new(), conv_rx: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
         };
         a.scan();
         a
@@ -786,8 +794,34 @@ impl App {
         });
     }
 
+    /// convert one function to C++ or Rust in the background (shown on its tab when done)
+    fn convert(&mut self, dir: &Path, name: &str, to: CodeTab) {
+        let key = (dir.to_path_buf(), name.to_string(), to);
+        if self.conv_rx.is_some() || self.conv.contains_key(&key) { return; }
+        let (tx, rx) = channel();
+        let (d, n) = (dir.to_path_buf(), name.to_string());
+        std::thread::spawn(move || {
+            let r = if to == CodeTab::Rust {
+                crate::rust::rust_one(&d, &n).map(|t| (t, None))
+            } else {
+                crate::builder::convert_one(&d, Lang::Cpp, &n).map(|o| (o.code, o.error))
+            };
+            let _ = tx.send(r);
+        });
+        self.conv_rx = Some((key, rx));
+    }
+
     // ---- code browser -----------------------------------------------------------------------------------
     fn code_page(&mut self, ui: &mut egui::Ui) {
+        if let Some((key, rx)) = &self.conv_rx {
+            match rx.try_recv() {
+                Ok(r) => { let key = key.clone(); self.conv.insert(key, r); self.conv_rx = None; self.code = None; }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let key = key.clone(); self.conv.insert(key, Err("The conversion stopped unexpectedly".into())); self.conv_rx = None; self.code = None;
+                }
+                Err(_) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(150)),
+            }
+        }
         if let Some((d, rx)) = &self.sources_rx {
             if let Ok(r) = rx.try_recv() {
                 let d = d.clone();
@@ -835,6 +869,7 @@ impl App {
             self.note_draft = self.notes.get(&f.address).cloned().unwrap_or_default();
             self.note_for = Some(f.address.clone());
         }
+        let mut want: Option<CodeTab> = None;
         if ui.available_width() > 760.0 { egui::SidePanel::right("details").resizable(true).default_width(270.0).min_width(220.0)
             .frame(Frame::new().fill(BG_CARD).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(14)).stroke(Stroke::new(1.0, BORDER)))
             .show_inside(ui, |ui| {
@@ -852,11 +887,29 @@ impl App {
                 ui.label(RichText::new(&f.signature).monospace().size(11.5).color(GREEN));
                 ui.add_space(10.0);
                 let w = ui.available_width();
-                if ui.add(ghost_button("💾  Save .c…").min_size(Vec2::new(w, 34.0))).clicked() {
-                    if let Some(to) = rfd::FileDialog::new().set_file_name(format!("{}.c", f.name)).save_file() {
-                        let ok = std::fs::write(&to, p.c_of(&f)).is_ok();
+                // Save what the tab shows: the C, the C++ or the Rust (the assembly saves as .c's neighbour, .asm)
+                let (ext, text) = match self.tab {
+                    CodeTab::C => ("c", Some(p.c_of(&f))),
+                    CodeTab::Asm => ("asm", Some(p.asm_of(&f))),
+                    t => ("", self.conv.get(&(p.dir.clone(), f.name.clone(), t)).and_then(|r| r.as_ref().ok()).map(|r| r.0.clone())),
+                };
+                let ext = if ext.is_empty() { if self.tab == CodeTab::Cpp { "cpp" } else { "rs" } } else { ext };
+                if ui.add_enabled(text.is_some(), ghost_button(&format!("💾  Save .{}…", ext)).min_size(Vec2::new(w, 34.0))).clicked() {
+                    if let Some(to) = rfd::FileDialog::new().set_file_name(format!("{}.{}", f.name, ext)).save_file() {
+                        let ok = std::fs::write(&to, text.unwrap_or_default()).is_ok();
                         self.toast = Some((if ok { format!("Saved {}", to.display()) } else { "Could not save".into() }, Instant::now(), !ok));
                     }
+                }
+                let rust_ok = crate::rust::c2rust().is_some();
+                let free = self.conv_rx.is_none();
+                if ui.add_enabled(free && f.decompiled, ghost_button("➡  C to C++").min_size(Vec2::new(w, 34.0)))
+                    .on_hover_text("This function's C as C++ (extern \"C\", C++ keywords renamed), checked with g++").clicked() {
+                    want = Some(CodeTab::Cpp);
+                }
+                if ui.add_enabled(free && f.decompiled && rust_ok, ghost_button("➡  C to Rust").min_size(Vec2::new(w, 34.0)))
+                    .on_hover_text(if rust_ok { "This function's C, checked with clang, translated to Rust by c2rust" }
+                                   else { "c2rust is not installed: cargo install --git https://github.com/immunant/c2rust c2rust" }).clicked() {
+                    want = Some(CodeTab::Rust);
                 }
                 let all = p.dir.join("export").join("all_decompiled.c");
                 if all.is_file() && ui.add(ghost_button("📄  Open all_decompiled.c").min_size(Vec2::new(w, 34.0))).clicked() {
@@ -874,23 +927,43 @@ impl App {
                 }
                 ui.label(RichText::new(format!("{} notes in this project", self.notes.len())).size(11.5).color(TEXT_DIM));
             }); }
+        if let Some(t) = want {
+            let d = self.project.as_ref().unwrap().dir.clone();
+            self.tab = t; self.code = None;
+            self.convert(&d, &f.name, t);
+        }
+        let p = self.project.as_ref().unwrap();
         ui.add(egui::Label::new(bold(&f.name, 22.0).color(TEXT)).truncate());
         ui.label(RichText::new(format!("{}  ·  {} bytes  ·  {} callers  ·  {} calls", f.address, f.size, f.callers, f.callees)).color(TEXT_DIM));
         if let Some((file, direct)) = self.project.as_ref().and_then(|p| p.source_of(&f)) {
             ui.label(RichText::new(format!("from {}  ({})", file, if *direct { "its own assert names the file" } else { "between functions from that file" }))
                 .color(if *direct { GREEN } else { LIME }));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             {
-                for (t, label) in [(CodeTab::C, "C"), (CodeTab::Asm, "Assembly")] {
+                for (t, label, tip) in [(CodeTab::C, "C", "The function as Ghidra decompiled it"),
+                                        (CodeTab::Cpp, "C to C++", "Convert this function's C to C++ (checked with g++)"),
+                                        (CodeTab::Rust, "C to Rust", "Translate this function's C to Rust with c2rust"),
+                                        (CodeTab::Asm, "Assembly", "The function's machine code")] {
                     let on = self.tab == t;
                     let b = egui::Button::new(bold(label, 14.0).color(if on { Color32::BLACK } else { TEXT }))
-                        .fill(if on { GREEN } else { BG_CARD_HI }).corner_radius(CornerRadius::same(16)).min_size(Vec2::new(96.0, 34.0));
-                    if ui.add(b).clicked() { self.tab = t; self.code = None; }
+                        .fill(if on { GREEN } else { BG_CARD_HI }).corner_radius(CornerRadius::same(16)).min_size(Vec2::new(80.0, 34.0));
+                    if ui.add(b).on_hover_text(tip).clicked() { self.tab = t; self.code = None; }
                 }
-                if ui.add(ghost_button("📋  Copy")).clicked() {
-                    let text = if self.tab == CodeTab::C { p.c_of(&f) } else { p.asm_of(&f) };
-                    ui.ctx().copy_text(text);
+                let text = match self.tab {
+                    CodeTab::C => Some(p.c_of(&f)),
+                    CodeTab::Asm => Some(p.asm_of(&f)),
+                    t => self.conv.get(&(p.dir.clone(), f.name.clone(), t)).and_then(|r| r.as_ref().ok()).map(|r| r.0.clone()),
+                };
+                if ui.add_enabled(text.is_some(), ghost_button("📋  Copy")).clicked() {
+                    ui.ctx().copy_text(text.clone().unwrap_or_default());
+                }
+                let ext = match self.tab { CodeTab::C => "c", CodeTab::Cpp => "cpp", CodeTab::Rust => "rs", CodeTab::Asm => "asm" };
+                if ui.add_enabled(text.is_some(), ghost_button("💾  Save")).on_hover_text(format!("Save as {}.{}", f.name, ext)).clicked() {
+                    if let Some(to) = rfd::FileDialog::new().set_file_name(format!("{}.{}", f.name, ext)).save_file() {
+                        let ok = std::fs::write(&to, text.unwrap_or_default()).is_ok();
+                        self.toast = Some((if ok { format!("Saved {}", to.display()) } else { "Could not save".into() }, Instant::now(), !ok));
+                    }
                 }
             }
         });
@@ -904,8 +977,68 @@ impl App {
             }
         }
         ui.add_space(8.0);
+        if matches!(self.tab, CodeTab::Cpp | CodeTab::Rust) {
+            let key = (p.dir.clone(), f.name.clone(), self.tab);
+            let lang = if self.tab == CodeTab::Cpp { "C++" } else { "Rust" };
+            let running = self.conv_rx.as_ref().map(|(k, _)| *k == key).unwrap_or(false);
+            match self.conv.get(&key) {
+                _ if running => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(bold(format!("Converting {} to {} …", f.name, lang), 15.0).color(TEXT));
+                    });
+                    ui.label(RichText::new("The first conversion in a project prepares the whole game's header (one to a few minutes, by the game's size); after that it takes a moment.").color(TEXT_DIM));
+                    return;
+                }
+                None => {
+                    if !f.decompiled {
+                        ui.label(RichText::new("This function was not decompiled, so there is no C to convert.").color(TEXT_DIM));
+                    } else if self.tab == CodeTab::Rust && crate::rust::c2rust().is_none() {
+                        ui.label(RichText::new("c2rust is not installed: cargo install --git https://github.com/immunant/c2rust c2rust").color(AMBER));
+                    } else if self.conv_rx.is_some() {
+                        ui.label(RichText::new("Another conversion is running; this one starts when it is done.").color(TEXT_DIM));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                    } else {
+                        let d = p.dir.clone();
+                        self.convert(&d, &f.name, self.tab);
+                        ui.ctx().request_repaint();
+                    }
+                    return;
+                }
+                Some(Err(e)) => {
+                    let e = e.clone();
+                    Frame::new().fill(RED.gamma_multiply(0.1)).stroke(Stroke::new(1.0, RED.gamma_multiply(0.5))).corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::same(12)).show(ui, |ui| {
+                            ui.label(bold(format!("Not converted to {}", lang), 14.0).color(RED));
+                            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| { ui.label(RichText::new(e).monospace().size(12.0).color(TEXT)); });
+                        });
+                    if ui.add(ghost_button("🔄  Try again")).clicked() { self.conv.remove(&key); }
+                    return;
+                }
+                Some(Ok((_, Some(err)))) => {
+                    let first: String = err.lines().filter(|l| l.contains("error")).take(4).collect::<Vec<_>>().join("\n");
+                    Frame::new().fill(AMBER.gamma_multiply(0.1)).stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5))).corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::same(10)).show(ui, |ui| {
+                            ui.label(bold("g++ does not compile this yet", 13.0).color(AMBER));
+                            ui.label(RichText::new(first).monospace().size(11.5).color(TEXT));
+                        });
+                    ui.add_space(6.0);
+                }
+                Some(Ok(_)) => {
+                    ui.label(RichText::new(if self.tab == CodeTab::Cpp { "✔ compiles with g++" } else { "✔ translated by c2rust (the Build page's Rust tab checks the whole crate with cargo)" }).size(12.5).color(GREEN));
+                    ui.add_space(4.0);
+                }
+            }
+        }
         if self.code.as_ref().map(|c| c.0 != fi || c.1 != self.tab).unwrap_or(true) {
-            let job = if self.tab == CodeTab::C { syntax::highlight_c_code(&p.c_of(&f)) } else { syntax::highlight_asm(&p.asm_of(&f)) };
+            let job = match self.tab {
+                CodeTab::C => syntax::highlight_c_code(&p.c_of(&f)),
+                CodeTab::Asm => syntax::highlight_asm(&p.asm_of(&f)),
+                t => {
+                    let code = self.conv.get(&(p.dir.clone(), f.name.clone(), t)).and_then(|r| r.as_ref().ok()).map(|r| r.0.clone()).unwrap_or_default();
+                    if t == CodeTab::Rust { syntax::highlight_rust(&code) } else { syntax::highlight_cpp(&code) }
+                }
+            };
             self.code = Some((fi, self.tab, job));
         }
         Frame::new().fill(BG_CODE).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(14))
@@ -1082,6 +1215,8 @@ impl App {
     fn self_shot(&mut self, ctx: &egui::Context) {
         let Ok(out) = std::env::var("XBOXSTUDIO_SHOT") else { return };
         ctx.request_repaint();
+        // XBOXSTUDIO_ZOOM=0.75: smaller interface, to see the wide layout in a small window
+        if let Some(z) = std::env::var("XBOXSTUDIO_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()) { ctx.set_zoom_factor(z); }
         if self.scanning || self.shot_frames == 0 && self.t_start.elapsed().as_millis() < 300 { return; }
         self.shot_frames += 1;
         if self.shot_frames == 2 {
@@ -1100,6 +1235,13 @@ impl App {
                 _ => {}
             }
             if let Ok(f) = std::env::var("XBOXSTUDIO_FUNC") { self.open_function(&f); }
+            // XBOXSTUDIO_TAB=cpp|rust|asm: the code tab to show (C++ and Rust convert the function first)
+            match std::env::var("XBOXSTUDIO_TAB").as_deref() {
+                Ok("cpp") => { self.tab = CodeTab::Cpp; self.code = None; }
+                Ok("rust") => { self.tab = CodeTab::Rust; self.code = None; }
+                Ok("asm") => { self.tab = CodeTab::Asm; self.code = None; }
+                _ => {}
+            }
             // XBOXSTUDIO_PLAY=<seconds>: press Play, and take the picture once the run is over
             if let (Ok(s), Some(i)) = (std::env::var("XBOXSTUDIO_PLAY"), self.sel) {
                 self.play_secs = s.parse().unwrap_or(10);
@@ -1109,6 +1251,7 @@ impl App {
         // XBOXSTUDIO_SHOT_LIVE=<n>: take it while the game runs, once its picture has changed n times
         let live_ready = std::env::var("XBOXSTUDIO_SHOT_LIVE").ok().and_then(|v| v.parse::<u32>().ok())
             .is_some_and(|n| self.play_live.as_ref().is_some_and(|l| l.2 / 2 >= n));
+        if self.shot_frames == 39 && self.conv_rx.is_some() { self.shot_frames = 38; }
         if self.shot_frames == 39 && !live_ready && (self.play_rx.is_some() || self.play_report.is_none() && std::env::var("XBOXSTUDIO_PLAY").is_ok()) {
             self.shot_frames = 38;
         }

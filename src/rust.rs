@@ -204,6 +204,29 @@ pub fn to_rust(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBo
     Ok(RustReport { translated: good.len(), total, rs_files, dir: out })
 }
 
+/// One function from C to Rust (the Code page's button): its C is made ready and checked by clang as
+/// in a full translation, then c2rust translates that one file. Gives the Rust, or why it could not.
+pub fn rust_one(project_dir: &Path, name: &str) -> Result<String, String> {
+    let tool = c2rust().ok_or("c2rust is not installed: cargo install --git https://github.com/immunant/c2rust c2rust")?;
+    let one = builder::convert_one(project_dir, Lang::RustC, name)?;
+    if let Some(e) = &one.error {
+        return Err(format!("clang does not compile this function's C yet, so c2rust cannot translate it:\n\n{}", e.trim()));
+    }
+    let root = project_dir.join(Lang::RustC.folder());
+    let work = root.join("one");
+    let cc = commands(&work.join(".cc"), &root, &root.join("include"), &[one.path.clone()])?;
+    let out = work.join("rust");
+    let o = transpile(&tool, &cc, &out);
+    let rs = out.join("src").join(format!("{}.rs", stem(&one.path)));
+    let text = fs::read_to_string(&rs).map_err(|_| {
+        let err = String::from_utf8_lossy(&o.stderr);
+        let why = err.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("c2rust wrote nothing for it").trim().to_string();
+        format!("c2rust could not translate this function: {}", why)
+    })?;
+    // the game's other functions and globals it uses come first, as c2rust's extern "C" declarations
+    Ok(text)
+}
+
 fn walk_count(d: &Path, ext: &str) -> usize {
     let mut n = 0;
     let mut todo = vec![d.to_path_buf()];

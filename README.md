@@ -22,7 +22,10 @@ It is written in Rust with egui.
   3. Runs Ghidra headless and exports every function as C and as assembly.
   4. Compiles each function as 32-bit C with GCC, to show how much already builds.
 - **Code**: a searchable function list, with syntax-highlighted C and assembly views, each function's
-  details, Save .c, and your own notes per function (saved in the project).
+  details, Copy and Save, and your own notes per function (saved in the project). **C to C++** and
+  **C to Rust** convert the function you are looking at, as the Build tab does for the whole game: C++
+  checked with g++, Rust translated by c2rust from the C clang accepts. The first conversion in a project
+  prepares the whole game's header (one to a few minutes, by the size of the game); after that each function takes under a second.
 - **Build**: three tabs, one per language:
   - **C**: every function compiled as 32-bit C with GCC (for Corvette, 96% of functions compile);
   - **C++**: a C++ project with CMake (`export/cpp`), built with g++ (86%);
@@ -48,6 +51,7 @@ xbox-studio --info <game folder | .iso | .xbe>
 xbox-studio --to-pe <game> out.exe
 xbox-studio --decompile <game> [project dir]
 xbox-studio --build <project dir> [c|cpp|rust]
+xbox-studio --convert <project dir> <function> cpp|rust
 xbox-studio --play <game> [seconds]
 ```
 
@@ -147,10 +151,10 @@ project; where it follows xemu's code the file says so, see License) runs that c
 
 Status (45-second runs): all 8 test games run without crashing, also six JSRFs at once. Halo shows its main menu (and with the gamepad goes on through profile, difficulty and into its first level's opening cutscene, drawn in 3D), Black its
 title screen (Start takes it on through the hard disk check, the opening credits and the next
-movie to its main menu, about 3 minutes in; that movie's picture is still garbled), 007 its legal screen, Close Combat its title background, JSRF its intro logos, Army
+movie to its main menu, about 3 minutes in; that movie's scan lines are in the movie itself), 007 its legal screen, Close Combat its title background, JSRF its intro logos, Army
 Men its intro movie and loading screen, Forza its intro movie, Corvette its legal screens (its TDK
 movie stays black; with the gamepad it goes through its menus, shows the car on the colour screen,
-and races). Black's and Corvette's XMV movies need a decoder. Halo, Army Men, 007, Corvette and Close Combat make sound. Next: getting into
+and races). Corvette's TDK movie needs looking at. Halo, Army Men, 007, Corvette and Close Combat make sound. Next: getting into
 menus and 3D scenes, then the effects DSPs.
 
 Debugging aids (environment variables for `runtime/`): `XR_PROBE=addr,…` logs registers each time the

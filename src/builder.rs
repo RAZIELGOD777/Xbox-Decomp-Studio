@@ -398,6 +398,74 @@ pub fn build(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool
 }
 
 pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool>) -> Result<BuildReport, String> {
+    match build_inner(project_dir, lang, tx, cancel, None)? {
+        Built::All(r) => Ok(r),
+        Built::One(_) => Err("internal: one function built".into()),
+    }
+}
+
+/// One function, made ready for a language and compiled on its own (the Code page's C to C++ / C to
+/// Rust buttons). The header is the whole game's, as in a full build; the files go to `<folder>/one`,
+/// so a full build's results are left alone.
+pub struct OneFunction {
+    /// the function as written for the language (with its #include lines)
+    pub code: String,
+    /// the file it was written to
+    pub path: PathBuf,
+    /// the compiler's complaint, if it does not compile
+    pub error: Option<String>,
+}
+
+enum Built { All(BuildReport), One(OneFunction) }
+
+pub fn convert_one(project_dir: &Path, lang: Lang, name: &str) -> Result<OneFunction, String> {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    match build_inner(project_dir, lang, &tx, Arc::new(AtomicBool::new(false)), Some(name))? {
+        Built::One(o) => Ok(o),
+        Built::All(_) => Err("internal: whole build".into()),
+    }
+}
+
+/// a decompiled function's C as written for a language: Ghidra's register variables declared, C++
+/// keywords renamed and C linkage for C++, a return value on every way out for Rust
+fn source_for(lang: Lang, name: &str, t: &str, declared: &HashSet<String>) -> String {
+    let mut code = fix_function(t, declared);
+    if lang == Lang::RustC && returns_void(t) {
+        // it now returns EAX (undefined4): Rust needs a value on every way out, C did not
+        code = code.replace("return;", "return 0;");
+        if let Some(k) = code.rfind('}') { code.insert_str(k, "  return 0;\n"); }
+    }
+    let ident = Regex::new(r"^[A-Za-z_]\w*$").unwrap();
+    if lang == Lang::Cpp && ident.is_match(name) {
+        // game.h declares every function as taking any arguments (C++ has no loose prototypes);
+        // here that declaration is renamed away so the real one, with C linkage, can be defined
+        let code = cpp_safe(&code);
+        let at = code.lines().position(|l| !l.trim().is_empty() && !l.trim_start().starts_with("/*") && !l.trim_start().starts_with("//")).unwrap_or(0);
+        let body: Vec<String> = code.lines().enumerate().map(|(k, l)| if k == at { format!("extern \"C\" {}", l) } else { l.to_string() }).collect();
+        format!("#define {n} {n}__decl\n#include \"game.h\"\n#undef {n}\n\n{}\n", body.join("\n"), n = name)
+    } else if lang == Lang::Cpp {
+        format!("#include \"game.h\"\n\n{}", cpp_safe(&code))
+    } else {
+        format!("#include \"game.h\"\n\n{}", code)
+    }
+}
+
+/// the single-function path, when game.h from an earlier run is still current: compile just this one
+fn compile_one(lang: Lang, cc: &str, inc: &Path, work: &Path, c_file: &str, code: String) -> Result<OneFunction, String> {
+    let (src, obj) = (work.join("src"), work.join("obj"));
+    for d in [&src, &obj] { fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+    let stem = format!("{}{}", lang.file_prefix(), c_file.trim_end_matches(".c"));
+    let path = src.join(format!("{}.{}", stem, lang.ext()));
+    fs::write(&path, &code).map_err(|e| e.to_string())?;
+    let out = Command::new(cc).args(lang.lenient(cc)).args(["-O0", "-c", "-I"]).arg(inc).arg(&path)
+        .arg("-o").arg(obj.join(format!("{}.o", stem))).output().map_err(|e| e.to_string())?;
+    let error = if out.status.success() { None } else { Some(String::from_utf8_lossy(&out.stderr).into_owned()) };
+    Ok(OneFunction { code, path, error })
+}
+
+fn modified(p: &Path) -> Option<std::time::SystemTime> { fs::metadata(p).ok()?.modified().ok() }
+
+fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBool>, only: Option<&str>) -> Result<Built, String> {
     let cxx = lang == Lang::Cpp;
     let strict = lang != Lang::C;
     let t0 = std::time::Instant::now();
@@ -423,9 +491,21 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
     }
 
     let build = project_dir.join(lang.folder());
+    if let Some(n) = only {
+        // the headers from an earlier run (this button or a full build), newer than the decompile: reuse
+        // them as they are and only make this one function ready
+        let cached = build.join("include").join("declared.txt");
+        let fresh = match (modified(&cached), modified(&export.join("functions.json"))) { (Some(a), Some(b)) => a >= b, _ => false };
+        if let (true, Some(f)) = (fresh && build.join("include").join("game.h").is_file(), funcs.iter().find(|f| f.name == n && f.decompiled && !f.c_file.is_empty())) {
+            let declared: HashSet<String> = fs::read_to_string(&cached).unwrap_or_default().lines().map(|l| l.to_string()).collect();
+            let t = fs::read_to_string(export.join("decompiled").join(&f.c_file)).map_err(|e| e.to_string())?;
+            return compile_one(lang, &cc, &build.join("include"), &build.join("one"), &f.c_file, source_for(lang, n, &t, &declared)).map(Built::One);
+        }
+    }
     let inc = build.join("include");
-    let obj = build.join("obj");
-    let errs = build.join("errors");
+    let work = if only.is_some() { build.join("one") } else { build.clone() };
+    let obj = work.join("obj");
+    let errs = work.join("errors");
     let _ = fs::remove_dir_all(&obj);
     let _ = fs::remove_dir_all(&errs);
     for d in [&inc, &obj, &errs] {
@@ -456,6 +536,9 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
     }
 
     let units: Vec<&Func> = funcs.iter().filter(|f| f.decompiled && !f.c_file.is_empty()).collect();
+    if let Some(n) = only {
+        if !units.iter().any(|f| f.name == n) { return Err(format!("{} was not decompiled, so there is no C to convert", n)); }
+    }
     let not_decompiled = funcs.len() - units.len();
     let ident = Regex::new(r"^[A-Za-z_]\w*$").unwrap();
     let fnames: HashSet<String> = funcs.iter().map(|f| f.name.clone()).filter(|n| ident.is_match(n)).collect();
@@ -474,7 +557,10 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
         .collect();
     let named = Regex::new(r"\b((?:_?(?:PTR|DAT|LAB|s|u|BYTE|WORD|DWORD|QWORD|FLOAT|DOUBLE|switchD|switchdataD)_\w*?[0-9a-f]{8,})|[A-Za-z]\w*_exref)\b").unwrap();
     let call = Regex::new(r"\b([A-Za-z_]\w*)\s*\(").unwrap();
-    const KW: &[&str] = &["if", "while", "for", "switch", "return", "sizeof", "do", "else", "case", "goto"];
+    // keywords and built-in type names: `(unsigned long)(x)` is a cast, not a call to `long`
+    const KW: &[&str] = &["if", "while", "for", "switch", "return", "sizeof", "do", "else", "case", "goto",
+        "long", "int", "short", "char", "signed", "unsigned", "float", "double", "void", "bool", "_Bool",
+        "const", "volatile", "struct", "union", "enum", "__attribute__", "__asm__", "asm", "typeof", "__typeof__"];
     let mut externals: BTreeSet<String> = BTreeSet::new();
     let mut guessed: BTreeSet<String> = BTreeSet::new();
     for (_, t) in &texts {
@@ -586,8 +672,11 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
     let _ = &funcs.iter().map(|f| &f.signature).count();
     fs::write(inc.join("game.h"), h.join("\n") + "\n").map_err(|e| e.to_string())?;
     if let Err(e) = compiles(&cc, &inc, "game.h", lang) {
+        let _ = fs::remove_file(inc.join("declared.txt"));
         return Err(format!("The generated game.h does not compile, so nothing can be built:\n{}", e));
     }
+    // the globals game.h declares, so one function can later be made ready without redoing game.h
+    let _ = fs::write(inc.join("declared.txt"), gl.keys().cloned().collect::<Vec<_>>().join("\n"));
     log(format!(
         "Compiling {} functions as {} with {} ({} globals declared{}) …",
         units.len(),
@@ -598,35 +687,19 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
     ));
 
     // compile, in parallel
-    let src = build.join("src");
+    let src = work.join("src");
     let _ = fs::remove_dir_all(&src);
     fs::create_dir_all(&src).map_err(|e| e.to_string())?;
     let declared: HashSet<String> = gl.keys().cloned().collect();
     let jobs: Vec<(String, String, String)> = texts
         .iter()
-        .map(|(i, t)| {
-            let mut code = fix_function(t, &declared);
-            let name = &units[*i].name;
-            if lang == Lang::RustC && returns_void(t) {
-                // it now returns EAX (undefined4): Rust needs a value on every way out, C did not
-                code = code.replace("return;", "return 0;");
-                if let Some(k) = code.rfind('}') { code.insert_str(k, "  return 0;\n"); }
-            }
-            let file = if cxx && ident.is_match(name) {
-                // game.h declares every function as taking any arguments (C++ has no loose prototypes);
-                // here that declaration is renamed away so the real one, with C linkage, can be defined
-                let code = cpp_safe(&code);
-                let at = code.lines().position(|l| !l.trim().is_empty() && !l.trim_start().starts_with("/*") && !l.trim_start().starts_with("//")).unwrap_or(0);
-                let body: Vec<String> = code.lines().enumerate().map(|(k, l)| if k == at { format!("extern \"C\" {}", l) } else { l.to_string() }).collect();
-                format!("#define {n} {n}__decl\n#include \"game.h\"\n#undef {n}\n\n{}\n", body.join("\n"), n = name)
-            } else if cxx {
-                format!("#include \"game.h\"\n\n{}", cpp_safe(&code))
-            } else {
-                format!("#include \"game.h\"\n\n{}", code)
-            };
-            (name.clone(), units[*i].c_file.clone(), file)
-        })
+        .filter(|(i, _)| only.map(|n| units[*i].name == n).unwrap_or(true))
+        .map(|(i, t)| (units[*i].name.clone(), units[*i].c_file.clone(), source_for(lang, &units[*i].name, t, &declared)))
         .collect();
+    if only.is_some() {
+        let (_, c_file, code) = jobs.into_iter().next().ok_or("the function's C file could not be read")?;
+        return compile_one(lang, &cc, &inc, &work, &c_file, code).map(Built::One);
+    }
     let total = jobs.len();
     let next = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicUsize::new(0));
@@ -741,5 +814,5 @@ pub fn build_lang(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cance
              Xbox kernel and talks to Xbox hardware. report.txt lists the functions that do not compile yet.\n");
     }
     let _ = fs::write(build.join("report.json"), serde_json::to_string_pretty(&report).unwrap_or_default());
-    Ok(report)
+    Ok(Built::All(report))
 }

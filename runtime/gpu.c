@@ -23,6 +23,7 @@ static int nsema_seen;
 
 #define REG(o) gpu[(o) / 4]
 static inline volatile u32 *ram(u32 phys) { return hw_ram(phys); }
+void patches_vblank(void);
 
 /* NV_PMC_INTR_0: which units have an interrupt waiting (and enabled) */
 void gpu_update_pmc(void) {
@@ -419,6 +420,7 @@ void *gpu_thread(void *arg) {
             vblanks++;
             if (vblanks % 60 == 0) gpu_save_frame();   /* once a second: the latest picture */
             if (vblanks % 2 == 0) live_frame();        /* 30 times a second for the studio */
+            patches_vblank();                          /* per-game patches (patches.c) */
             REG(0x600100) |= 1;
             /* the video overlay (movies) takes its queued buffers at vertical blank: NV_PVIDEO_BUFFER
              * clears and NV_PVIDEO_INTR says which were taken */

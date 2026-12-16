@@ -10,6 +10,7 @@ mod symbols;
 mod syntax;
 mod ui;
 mod xbe;
+mod xdksig;
 mod xiso;
 
 use std::path::PathBuf;
@@ -43,6 +44,15 @@ fn main() -> eframe::Result<()> {
         match symbols::fetch(t, e) {
             Ok(n) => { println!("{} names for {} from {}", n, game.info.title, symbols::source(t).unwrap_or_default()); std::process::exit(0) }
             Err(err) => { eprintln!("{}: {err}", game.info.title); std::process::exit(1) }
+        }
+    }
+    // --xdk-names <game>: find the XDK library functions with the studio's signatures
+    if let Some((_, g)) = arg_after(&args, "--xdk-names") {
+        let t0 = std::time::Instant::now();
+        match symbols::scan_xdk(&g) {
+            Ok((f, d, w, b)) => { println!("XDK {b}: found {f} functions and {d} data of {w} library names in {:.1} s, saved to {}",
+                t0.elapsed().as_secs_f32(), symbols::dir().display()); std::process::exit(0) }
+            Err(e) => { eprintln!("{}: {e}", g.display()); std::process::exit(1) }
         }
     }
     // --sources <project>: which source file each function came from (asserts' file names)

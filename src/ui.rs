@@ -197,6 +197,8 @@ pub struct App {
     play_keys: Arc<std::sync::Mutex<crate::play::Pad>>,
     /// fetching a community map of names: for which title, and the result
     names_rx: Option<(u32, std::sync::mpsc::Receiver<Result<usize, String>>)>,
+    /// the XDK library scan (xdksig.rs) running for a game
+    xdk_rx: Option<std::sync::mpsc::Receiver<Result<(usize, usize, usize, u16), String>>>,
     /// working out the open project's source files
     sources_rx: Option<(PathBuf, std::sync::mpsc::Receiver<Result<crate::sources::Sources, String>>)>,
     /// functions converted to C++ or Rust, by project, function and language
@@ -220,7 +222,7 @@ impl App {
             strsym: None, str_filter: String::new(), str_symbols: false,
             hex: None, hex_section: None, hex_goto: String::new(), hex_scroll: None,
             notes: Default::default(), note_draft: String::new(), note_for: None, toast: None, lang: Lang::C,
-            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), names_rx: None, sources_rx: None, conv: HashMap::new(), conv_rx: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
+            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), names_rx: None, xdk_rx: None, sources_rx: None, conv: HashMap::new(), conv_rx: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
         };
         a.scan();
         a
@@ -1181,6 +1183,11 @@ impl App {
                 changed |= ui.add(egui::Slider::new(&mut self.s.play_volume, 0..=100).suffix(" %")).changed();
                 ui.label(RichText::new("Sound while a game plays (0: silent)").size(12.0).color(TEXT_DIM));
             });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                changed |= ui.checkbox(&mut self.s.skip_intros, bold("Skip intro films", 15.0).color(TEXT)).changed();
+                ui.label(RichText::new("Logo and intro films end by themselves (Black). A or Start ends any film in Black.").size(12.0).color(TEXT_DIM));
+            });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.add(ghost_button("Find Ghidra")).clicked() {
@@ -1381,16 +1388,47 @@ impl App {
                 }
             }
         }
+        if let Some(rx) = &self.xdk_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.xdk_rx = None;
+                match r {
+                    Ok((f, d, w, b)) => {
+                        self.say(&format!("XDK {b} libraries: found {f} functions and {d} data of {w} names in {}", g.info.title), false);
+                        if let Some(dir) = self.project.as_ref().map(|p| p.dir.clone()) { self.open_project(&dir); }
+                    }
+                    Err(err) => self.say(&format!("Library names: {err}"), true),
+                }
+            }
+        }
         let known = crate::symbols::known(t, e);
         let links: Vec<_> = crate::symbols::LINKS.iter().filter(|l| l.0 == t).collect();
         let have = crate::symbols::load(t).len();
-        if known.is_none() && links.is_empty() && have == 0 { return; }
+        let xdk_build = g.info.libraries.iter().map(|l| l.build).find(|b| crate::xdksig::builds().contains(b));
+        if known.is_none() && links.is_empty() && have == 0 && xdk_build.is_none() { return; }
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(bold("Names from community projects", 17.0).color(TEXT));
+            if let Some(b) = xdk_build {
+                let done = crate::symbols::has_xdk(t);
+                ui.label(RichText::new(format!("XDK {b}: the studio can find this game's Direct3D, DirectSound, XAPI, XInput and other \
+                    library functions by their signatures (from TGP482's XboxXBE-Recomp, MIT).{}",
+                    if done { " Done for this game." } else { "" })).color(TEXT_DIM));
+                ui.horizontal(|ui| {
+                    let busy = self.xdk_rx.is_some();
+                    if ui.add_enabled(!busy, ghost_button(if done { "Find library names again" } else { "Find library names" })).clicked() {
+                        let (tx, rx) = channel();
+                        self.xdk_rx = Some(rx);
+                        let path = g.path.clone();
+                        std::thread::spawn(move || { let _ = tx.send(crate::symbols::scan_xdk(&path)); });
+                    }
+                    if busy { ui.spinner(); ui.label(RichText::new("scanning the executable…").color(TEXT_DIM)); }
+                });
+                ui.add_space(6.0);
+            }
             if have > 0 {
                 ui.label(RichText::new(format!("{have} names for this executable, from {}. They name functions in the decompiled code \
-                    and Play's hot spots.", crate::symbols::source(t).unwrap_or_else(|| "your file in the symbols folder".into()))).color(TEXT_DIM));
+                    and Play's hot spots.", crate::symbols::source(t).unwrap_or_else(|| if crate::symbols::dir().join(format!("{t:08X}.txt")).is_file() {
+                        "your file in the symbols folder".into() } else { "the studio's library scan".into() }))).color(TEXT_DIM));
             } else if let Some(k) = known {
                 ui.label(RichText::new(format!("{} publishes a map of this exact executable ({} licence): where its Direct3D, sound, \
                     controller, movie and game functions are.", k.project, k.license)).color(TEXT_DIM));

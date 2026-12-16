@@ -49,15 +49,32 @@ pub fn known(title_id: u32, entry: u32) -> Option<&'static Known> {
 }
 
 /// The names for a game: (address, name), sorted by address. Empty when there is no map.
+/// A map for the game wins over your own file, and both over the library names the studio found itself.
 pub fn load(title_id: u32) -> Vec<(u32, String)> {
-    let mut out = Vec::new();
-    for ext in ["toml", "txt"] {
-        if let Ok(t) = std::fs::read_to_string(dir().join(format!("{title_id:08X}.{ext}"))) { out.extend(parse(&t)); }
+    let mut out: Vec<(u32, usize, String)> = Vec::new();
+    for (rank, ext) in ["toml", "txt", "xdk.txt"].iter().enumerate() {
+        if let Ok(t) = std::fs::read_to_string(dir().join(format!("{title_id:08X}.{ext}"))) {
+            out.extend(parse(&t).into_iter().map(|(a, n)| (a, rank, n)));
+        }
     }
     out.sort();
     out.dedup_by(|a, b| a.0 == b.0);
-    out
+    out.into_iter().map(|(a, _, n)| (a, n)).collect()
 }
+
+/// Find the XDK library functions in the game's executable with the studio's signatures and keep them
+/// (`<title ID>.xdk.txt`): (functions, data, names the signatures know, XDK build).
+pub fn scan_xdk(game: &std::path::Path) -> Result<(usize, usize, usize, u16), String> {
+    let xbe = crate::xbe::Xbe::parse(crate::xiso::read_game_xbe(game)?)?;
+    let s = crate::xdksig::scan(&xbe)?;
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    std::fs::write(dir().join(format!("{:08X}.xdk.txt", xbe.info.title_id)), crate::xdksig::to_text(&s, &xbe.info.title))
+        .map_err(|e| e.to_string())?;
+    Ok((s.functions.len(), s.data.len(), s.wanted, s.build))
+}
+
+/// whether the studio already looked for library names in this game
+pub fn has_xdk(title_id: u32) -> bool { dir().join(format!("{title_id:08X}.xdk.txt")).is_file() }
 
 fn hex(s: &str) -> Option<u32> {
     let s = s.trim().trim_matches('"');

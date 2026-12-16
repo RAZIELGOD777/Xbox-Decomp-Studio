@@ -53,6 +53,8 @@ xbox-studio --decompile <game> [project dir]
 xbox-studio --build <project dir> [c|cpp|rust]
 xbox-studio --convert <project dir> <function> cpp|rust
 xbox-studio --play <game> [seconds]
+xbox-studio --names <game>        # download the known community map for the game
+xbox-studio --xdk-names <game>    # find the XDK library functions by their signatures
 ```
 
 ## Names from community projects
@@ -69,6 +71,17 @@ The studio doesn't ship their data; it downloads it on request. Your own maps ca
 (`<title ID>.toml` in XboxXBE-Recomp's `game.toml` form, or `.txt` lines `0xADDR name`). The card
 also links other projects for the game (Halo's decompilations, the Android ports, JSRF's and Forza's
 recompilations) whose licences don't allow using their data here.
+
+**Library names for any game.** For games built with XDK 4831 or 5849 the card also has **Find
+library names** (`--xdk-names <game>`): it finds the game's Direct3D, DirectSound, XAPI, XInput, XNet,
+Bink and C library functions (and Direct3D's device and state tables) by signatures, in a few
+seconds and without a map made for that game. The signatures (`xdk/`) and the scan (`src/xdksig.rs`,
+a Rust port of `xbe_symbols`) come from TGP482's [XboxXBE-Recomp](https://github.com/TGP482/XboxXBE-Recomp)
+SDK (MIT); they hold lengths and hashes of the library functions with addresses masked, never library
+code. Checked against the hand-made maps: 007 gets 195 of its map's 203 library names, all at the same
+addresses; Black gets 84, also all matching (its Direct3D is the link-time optimised build, which
+the SDK finds by constants, not ported here). Army Men, Close Combat and Forza get 190-205 each.
+Names from a map or your own file win over these.
 
 ## Source files from asserts
 
@@ -151,7 +164,9 @@ project; where it follows xemu's code the file says so, see License) runs that c
 
 Status (45-second runs): all 8 test games run without crashing, also six JSRFs at once. Halo shows its main menu (and with the gamepad goes on through profile, difficulty and into its first level's opening cutscene, drawn in 3D), Black its
 title screen (Start takes it on through the hard disk check, the opening credits and the next
-movie to its main menu, about 3 minutes in; that movie's scan lines are in the movie itself), 007 its legal screen, Close Combat its title background, JSRF its intro logos (and with the gamepad, past the anti-graffiti notice into its opening
+movie to its main menu, about 3 minutes in; that movie's scan lines are in the movie itself. With
+`runtime/patches.c`, A or Start ends any of Black's films, and Settings' **Skip intro films** ends the
+logo and intro films by themselves: the main menu comes up in about 23 seconds), 007 its legal screen, Close Combat its title background, JSRF its intro logos (and with the gamepad, past the anti-graffiti notice into its opening
 cutscene in 3D, drawn with its cel-shading ramps; the colours may still be off), Army
 Men its intro movie and loading screen, Forza its intro movie, Corvette its legal screens (its TDK
 movie stays black; with the gamepad it goes through its menus, shows the car on the colour screen,
@@ -206,3 +221,12 @@ runtime follows xemu's code, the file says which xemu file and whose copyright:
 - `runtime/apu.c`: voice lists, idle-voice traps and voice-off notifiers, after xemu's
   `hw/xbox/mcpx/apu/vp/vp.c` (LGPL-2.1-or-later; (c) 2012 espes, 2018-2019 Jannik Vogel,
   2019-2025 Matt Borgerson).
+
+From TGP482's MIT-licensed projects (Copyright (c) 2026 TGP482; MIT licence text in
+`xdk/LICENSE-XboxXBE-Recomp`):
+
+- `xdk/4831/signatures.toml`, `xdk/5849/signatures.toml` and the scan in `src/xdksig.rs`, from
+  [XboxXBE-Recomp](https://github.com/TGP482/XboxXBE-Recomp) (`tools/symbols/main.cpp`).
+- `runtime/patches.c`: Black's film-player addresses (the game, player and film records, the end
+  flag) from [BLACK-XBERecomp](https://github.com/TGP482/BLACK-XBERecomp) (`src/game/layout.h`,
+  `src/game/hooks.cpp` SkipVideo).

@@ -15,6 +15,8 @@ pub struct Settings {
     pub java_max_memory: String,
     /// Play: sound volume in percent (0 = silent)
     pub play_volume: u32,
+    /// Play: end intro films by themselves (games with a patch for it, e.g. Black)
+    pub skip_intros: bool,
 }
 
 impl Default for Settings {
@@ -29,6 +31,7 @@ impl Default for Settings {
             timeout_sec: 30,
             java_max_memory: "4G".into(),
             play_volume: 80,
+            skip_intros: false,
         }
     }
 }

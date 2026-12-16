@@ -19,6 +19,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("apu.c", include_str!("../runtime/apu.c")),
     ("nv2a.c", include_str!("../runtime/nv2a.c")),
     ("usb.c", include_str!("../runtime/usb.c")),
+    ("patches.c", include_str!("../runtime/patches.c")),
     ("xbox.h", include_str!("../runtime/xbox.h")),
     ("kernel_table.h", include_str!("../runtime/kernel_table.h")),
 ];
@@ -117,7 +118,7 @@ pub fn runtime_binary(log: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
     let out = Command::new("gcc")
         .current_dir(&dir)
         .args(CFLAGS)
-        .args(["main.c", "kernel.c", "disc.c", "gpu.c", "crypto.c", "apu.c", "nv2a.c", "usb.c", "-lm", "-o", "xbox-runtime.new"])
+        .args(["main.c", "kernel.c", "disc.c", "gpu.c", "crypto.c", "apu.c", "nv2a.c", "usb.c", "patches.c", "-lm", "-o", "xbox-runtime.new"])
         .output()
         .map_err(|e| format!("could not run gcc: {e}"))?;
     if !out.status.success() {
@@ -304,6 +305,8 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
         .arg("--input").arg(&inputf)
         .env("XR_VOLUME", format!("{:.2}", volume.min(100) as f32 / 100.0))
         .env("XR_AUDIO", if volume == 0 { "0" } else { "1" })
+        .env("XR_SKIP_INTROS", std::env::var("XR_SKIP_INTROS").unwrap_or_else(|_|
+            if crate::config::Settings::load().skip_intros { "1".into() } else { "0".into() }))
         .stdout(Stdio::null()).stderr(Stdio::null())
         .spawn().map_err(|e| format!("could not start the runtime: {e}"))?;
     // the runtime stops itself at the time limit; this is the backstop, and Cancel

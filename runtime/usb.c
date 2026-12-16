@@ -102,6 +102,8 @@ static void dev_reset(int d) { dev[d].address = 0; dev[d].config = 0; dev[d].pen
 static void set_report(const u8 *r) {
     if (memcmp(pad.report, r, 20)) { memcpy(pad.report, r, 20); pad.report_new = 1; }
 }
+/* for game patches (patches.c): bit 0 A pressed, bit 1 Start */
+u32 usb_pad_buttons(void) { return (pad.report[4] > 0x20 ? 1u : 0u) | ((pad.report[2] & 16) ? 2u : 0u); }
 static struct { char name[8]; int byte, mask; } names[] = {
     {"up", 2, 1}, {"down", 2, 2}, {"left", 2, 4}, {"right", 2, 8}, {"start", 2, 16}, {"back", 2, 32},
     {"ls", 2, 64}, {"rs", 2, 128}, {"a", 4, 0}, {"b", 5, 0}, {"x", 6, 0}, {"y", 7, 0}, {"black", 8, 0},

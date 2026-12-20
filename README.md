@@ -12,7 +12,7 @@ It is written in Rust with egui.
   When a game exists both as a folder and as an ISO, it appears as one tile.
 - **Game page**: shows the title, title ID, region, XDK version, sections, XDK libraries and the
   `xboxkrnl.exe` kernel calls the game imports, by name.
-- **Play**: runs the game on Xbox Studio's own native runtime (`runtime/`, no emulator) for a time you choose,
+- **Play**: runs the game on Xbox Studio's own native runtime (`runtime/`, no emulator) for a time you choose or until you stop it,
   then shows how far it got: kernel functions used, files opened, threads, GPU commands sent, where the code
   spends its time (named after the decompiled functions), and the last things it did. See *Native runtime* below.
 - **Decompile & Build** (one button):
@@ -26,12 +26,18 @@ It is written in Rust with egui.
   **C to Rust** convert the function you are looking at, as the Build tab does for the whole game: C++
   checked with g++, Rust translated by c2rust from the C clang accepts. The first conversion in a project
   prepares the whole game's header (one to a few minutes, by the size of the game); after that each function takes under a second.
+- **Code → Recompile**: edit a function's C, compile just that function, and compare the new x86 instructions with
+  the original ones side by side. Saving keeps the previous version in the project's `edit-history` folder. Build the C once first.
+  Formatting needs `clang-format` and the comparison needs `llvm-objdump`.
+  From a terminal: `--compare <project> <function name or address>`.
 - **Build**: three tabs, one per language:
   - **C**: every function compiled as 32-bit C with GCC (for Corvette, 96% of functions compile);
   - **C++**: a C++ project with CMake (`export/cpp`), built with g++ (86%);
   - **Rust**: the C is checked with clang and translated by [c2rust](https://github.com/immunant/c2rust)
     into a Cargo project (`export/rust`). Files rustc rejects are set aside until the crate compiles on stable Rust.
   Each tab lists the functions that don't build yet, with their errors.
+  Building again only compiles the functions that changed.
+- **Decompile again** keeps the previous export in a `previous-…` folder inside the project.
 - **Disc Files**: every file on the disc or in the game folder; extract all of them or a selection.
 - **Hex Inspector**: the XBE byte by byte; jump to any section, file offset or memory address.
 - **Strings & Symbols**: everything Ghidra found, searchable; click a symbol to open its code.

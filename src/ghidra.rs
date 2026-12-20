@@ -22,6 +22,52 @@ pub enum Event {
 }
 
 pub fn decompile(game: &Path, project: &Path, s: &Settings, tx: &Sender<Event>, cancel: Arc<AtomicBool>) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?.as_nanos();
+    fs::create_dir_all(project).map_err(|e| e.to_string())?;
+    let staging = project.join(format!("decompile-{stamp}"));
+    fs::create_dir(&staging).map_err(|e| e.to_string())?;
+    if let Err(e) = export_game(game, &staging, s, tx, cancel.clone()) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("Decompile cancelled".into());
+    }
+    let backup = project.join(format!("previous-{stamp}"));
+    publish(project, &staging, &backup).map_err(|e| format!("Cannot publish export ({e}). Check {} and {}", staging.display(), backup.display()))?;
+    let _ = fs::remove_dir(&staging);
+    if backup.exists() { let _ = tx.send(Event::Log(format!("Previous export saved in {}", backup.display()))); }
+    let _ = tx.send(Event::Stage("Done".into(), 1.0));
+    Ok(project.to_path_buf())
+}
+
+// Move only generated entries. Keep notes, builds and other project files in place.
+fn publish(project: &Path, staging: &Path, backup: &Path) -> std::io::Result<()> {
+    let mut moved = Vec::new();
+    let result = (|| {
+        for name in ["game.xbe", "game.exe", "project.json", "xbe.json", "scripts", "ghidra", "export"] {
+            let target = project.join(name);
+            if target.try_exists()? {
+                fs::create_dir_all(backup)?;
+                let previous = backup.join(name);
+                fs::rename(&target, &previous)?;
+                moved.push((previous, target.clone()));
+            }
+            let source = staging.join(name);
+            fs::rename(&source, &target)?;
+            moved.push((target, source));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for (from, to) in moved.into_iter().rev() { fs::rename(from, to)?; }
+    }
+    result
+}
+
+fn export_game(game: &Path, project: &Path, s: &Settings, tx: &Sender<Event>, cancel: Arc<AtomicBool>) -> Result<(), String> {
     let log = |m: String| { let _ = tx.send(Event::Log(m)); };
     let stage = |m: &str, f: f32| { let _ = tx.send(Event::Stage(m.to_string(), f)); };
     let hl = headless(&s.ghidra_dir).ok_or("Ghidra not found: set its folder in Settings")?;
@@ -45,10 +91,6 @@ pub fn decompile(game: &Path, project: &Path, s: &Settings, tx: &Sender<Event>, 
     fs::write(project.join("xbe.json"), serde_json::to_string_pretty(x).unwrap()).map_err(|e| e.to_string())?;
     fs::write(project.join("scripts").join("ExportXboxDecomp.java"), EXPORT_SCRIPT).map_err(|e| e.to_string())?;
     let export = project.join("export");
-    let _ = fs::remove_dir_all(export.join("decompiled"));
-    let _ = fs::remove_dir_all(export.join("disasm"));
-    let _ = fs::remove_file(export.join("functions.json"));
-
     stage("Ghidra: importing and analysing (several minutes for a big game)", 0.08);
     let mut cmd = crate::plat::cmd(&hl);
     cmd.arg(project.join("ghidra")).arg("game")
@@ -73,7 +115,7 @@ pub fn decompile(game: &Path, project: &Path, s: &Settings, tx: &Sender<Event>, 
     let mut done_line = String::new();
     if let Some(out) = child.stdout.take() {
         for l in BufReader::new(out).lines().map_while(Result::ok) {
-            if cancel.load(Ordering::Relaxed) { let _ = child.kill(); return Err("cancelled".into()); }
+            if cancel.load(Ordering::Relaxed) { let _ = child.kill(); let _ = child.wait(); return Err("cancelled".into()); }
             if let Some(c) = prog.captures(&l) {
                 let (a, b): (f32, f32) = (c[1].parse().unwrap_or(0.0), c[2].parse().unwrap_or(1.0));
                 if (a as u32) % 25 == 0 || a == b { stage(&format!("Decompiling {} of {}: {}", a, b, &c[3]), 0.45 + 0.53 * a / b.max(1.0)); }
@@ -88,10 +130,15 @@ pub fn decompile(game: &Path, project: &Path, s: &Settings, tx: &Sender<Event>, 
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     if let Some(h) = err { let _ = h.join(); }
-    if !export.join("functions.json").is_file() {
+    if !status.success() || done_line.is_empty() || !export.join("functions.json").is_file() {
         return Err(format!("Ghidra finished ({}) without an export: see the log", status));
     }
-    stage("Done", 1.0);
-    if !done_line.is_empty() { log(done_line); }
-    Ok(project.to_path_buf())
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &fs::read(export.join("metadata.json")).map_err(|e| e.to_string())?
+    ).map_err(|e| e.to_string())?;
+    if metadata["decompiled_ok"].as_u64().unwrap_or(0) == 0 {
+        return Err("Ghidra exported no C functions. The previous project was kept. Check the analysis log.".into());
+    }
+    log(done_line);
+    Ok(())
 }

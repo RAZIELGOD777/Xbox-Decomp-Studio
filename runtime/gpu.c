@@ -60,8 +60,13 @@ static u32 dma_base(u32 handle) {
     if (inst != 0xFFFFFFFFu) {
         volatile u32 *o = gpu + (0x700000 + inst) / 4;
         b = (o[2] & 0xFFFFF000u) | (o[0] >> 20);
-        rt_log("gpu: DMA object %08X at PRAMIN+%05X: class %03X, base %08X, limit %08X", handle, inst, o[0] & 0xFFF, b, o[1]);
-    } else rt_log("gpu: DMA object %08X not found", handle);
+        static unsigned logged;
+        if (logged++ < 32 || getenv("XR_TRACE_DMA"))
+            rt_log("gpu: DMA object %08X at PRAMIN+%05X: class %03X, base %08X, limit %08X", handle, inst, o[0] & 0xFFF, b, o[1]);
+    } else {
+        static unsigned missing;
+        if (missing++ < 16 || getenv("XR_TRACE_DMA")) rt_log("gpu: DMA object %08X not found", handle);
+    }
     last_h = handle;
     last_b = b;
     return b;

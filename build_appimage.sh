@@ -65,8 +65,10 @@ echo "[4/4] Building SquashFS image and assembling AppImage..."
 SQUASHFS_IMG="$BUILD_DIR/${APP_NAME}.squashfs"
 mksquashfs "$APPDIR" "$SQUASHFS_IMG" -root-owned -noappend -comp zstd -quiet
 
-cat "$RUNTIME_BIN" "$SQUASHFS_IMG" > "$OUT_APPIMAGE"
-chmod +x "$OUT_APPIMAGE"
+tmp_image="$(mktemp "$DIST_DIR/.XboxStudio.XXXXXX")"
+cat "$RUNTIME_BIN" "$SQUASHFS_IMG" > "$tmp_image"
+chmod 755 "$tmp_image"
+mv -f "$tmp_image" "$OUT_APPIMAGE"
 
 ls -lh "$OUT_APPIMAGE"
 echo "Successfully built native Rust AppImage: $OUT_APPIMAGE"

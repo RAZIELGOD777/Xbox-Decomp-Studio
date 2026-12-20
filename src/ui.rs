@@ -14,19 +14,19 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
-// ---- palette: deep green-black with Xbox-style neon green ----------------------------------------------
-const BG_ROOT: Color32 = Color32::from_rgb(0x07, 0x0B, 0x08);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(0x0B, 0x11, 0x0D);
-const BG_CARD: Color32 = Color32::from_rgb(0x11, 0x19, 0x13);
-const BG_CARD_HI: Color32 = Color32::from_rgb(0x16, 0x22, 0x19);
-const BG_INPUT: Color32 = Color32::from_rgb(0x0A, 0x10, 0x0C);
-const BG_CODE: Color32 = Color32::from_rgb(0x08, 0x0D, 0x0A);
-const BORDER: Color32 = Color32::from_rgb(0x1F, 0x2D, 0x22);
-const GREEN: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x4A);
-const GREEN_DEEP: Color32 = Color32::from_rgb(0x10, 0x7C, 0x10);
-const LIME: Color32 = Color32::from_rgb(0xB4, 0xF0, 0x3C);
-const TEXT: Color32 = Color32::from_rgb(0xEC, 0xF6, 0xEE);
-const TEXT_DIM: Color32 = Color32::from_rgb(0x95, 0xAD, 0x9A);
+// ---- palette: graphite and green ----------------------------------------------
+const BG_ROOT: Color32 = Color32::from_rgb(0x0e,0x10,0x15);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(0x13,0x16,0x1d);
+const BG_CARD: Color32 = Color32::from_rgb(0x19,0x1d,0x25);
+const BG_CARD_HI: Color32 = Color32::from_rgb(0x22,0x28,0x33);
+const BG_INPUT: Color32 = Color32::from_rgb(0x10,0x13,0x19);
+const BG_CODE: Color32 = Color32::from_rgb(0x0c,0x0e,0x13);
+const BORDER: Color32 = Color32::from_rgb(0x30,0x36,0x41);
+const GREEN: Color32 = Color32::from_rgb(0x86,0xed,0x96);
+const GREEN_DEEP: Color32 = Color32::from_rgb(0x20,0x3d,0x32);
+const LIME: Color32 = Color32::from_rgb(0xb7,0xdf,0x89);
+const TEXT: Color32 = Color32::from_rgb(0xf4,0xf6,0xfa);
+const TEXT_DIM: Color32 = Color32::from_rgb(0xa2,0xad,0xbd);
 const RED: Color32 = Color32::from_rgb(0xFF, 0x5A, 0x5A);
 const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB8, 0x30);
 
@@ -34,40 +34,40 @@ const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB8, 0x30);
 enum Page { Library, Game, Files, Code, Strings, Hex, Build, Pipeline, Settings }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum CodeTab { C, Cpp, Rust, Asm }
+enum CodeTab { C, Cpp, Rust, Asm, Edit }
 
 /// one function converted from C (the Code page's C to C++ / C to Rust): its code, and the
 /// compiler's complaint if it does not compile yet; or why it could not be converted
 type Converted = Result<(String, Option<String>), String>;
 
+fn nav_icon(p: &egui::Painter, c: egui::Pos2, page: Page, color: Color32) {
+    let stroke = Stroke::new(1.60_f32,color);
+    let at = |x,y| c + Vec2::new(x,y);
+    let line = |pts:&[(f32,f32)]| {p.add(egui::Shape::line(pts.iter().map(|&(x,y)|at(x,y)).collect(),stroke));};
+    let rect = |x,y,w,h| {p.rect_stroke(egui::Rect::from_min_size(at(x,y),Vec2::new(w,h)),1,stroke,egui::StrokeKind::Middle);};
+    match page {
+        Page::Library => for x in [-7.,1.] { for y in [-7.,1.] {rect(x,y,6.,6.);} },
+        Page::Game => {p.circle_stroke(c,7.5,stroke); p.circle_stroke(c,2.,stroke);},
+        Page::Files => line(&[(-8.,-6.),(-2.,-6.),(0.,-4.),(8.,-4.),(8.,6.),(-8.,6.),(-8.,-6.)]),
+        Page::Hex => {p.circle_stroke(at(-2.,-2.),5.5,stroke);line(&[(2.,2.),(7.,7.)]);},
+        Page::Code => {line(&[(-4.,-4.),(-8.,0.),(-4.,4.)]);line(&[(4.,-4.),(8.,0.),(4.,4.)]);line(&[(2.,-7.),(-2.,7.)]);},
+        Page::Strings => for y in [-5.,0.,5.] {line(&[(-7.,y),(-6.,y)]);line(&[(-2.,y),(7.,y)]);},
+        Page::Build => {line(&[(0.,-8.),(7.,-4.),(7.,4.),(0.,8.),(-7.,4.),(-7.,-4.),(0.,-8.)]);line(&[(-7.,-4.),(0.,0.),(7.,-4.)]);line(&[(0.,0.),(0.,8.)]);},
+        Page::Pipeline => {rect(-8.,-7.,6.,6.);rect(2.,1.,6.,6.);line(&[(-5.,-1.),(-5.,4.),(2.,4.)]);},
+        Page::Settings => for (x,y) in [(-3.,-5.),(3.,0.),(-2.,5.)] {line(&[(-8.,y),(x-2.,y)]);line(&[(x+2.,y),(8.,y)]);p.circle_stroke(at(x,y),1.8,stroke);},
+    }
+}
+
 fn bold(t: impl Into<String>, size: f32) -> RichText {
     RichText::new(t.into()).size(size).family(egui::FontFamily::Name("bold".into()))
 }
 fn card() -> Frame {
-    Frame::new().fill(BG_CARD).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(18))
+    Frame::new().fill(BG_CARD).stroke(Stroke::new(1.00_f32, BORDER)).corner_radius(CornerRadius::same(13))
         .inner_margin(Margin::same(18))
-        .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 26, spread: 0, color: Color32::from_black_alpha(140) })
-}
-fn gradient(p: &egui::Painter, r: egui::Rect, a: Color32, b: Color32) {
-    use egui::epaint::{Mesh, Vertex, WHITE_UV};
-    let mut m = Mesh::default();
-    for (pos, c) in [(r.left_top(), a), (r.right_top(), b), (r.right_bottom(), b), (r.left_bottom(), a)] {
-        m.vertices.push(Vertex { pos, uv: WHITE_UV, color: c });
-    }
-    m.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-    p.add(egui::Shape::mesh(m));
-}
-/// a soft glow: stacked translucent circles
-fn glow(p: &egui::Painter, c: egui::Pos2, r: f32, col: Color32) {
-    for i in 0..14 {
-        let k = 1.0 - i as f32 / 14.0;
-        p.circle_filled(c, r * (0.25 + 0.75 * k), col.gamma_multiply(0.018 * (1.0 + i as f32 * 0.25)));
-    }
+        .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 14, spread: 0, color: Color32::from_black_alpha(55) })
 }
 fn header(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.label(bold(title, 34.0).color(TEXT));
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(380.0), 4.0), egui::Sense::hover());
-    gradient(ui.painter(), r, GREEN, LIME.gamma_multiply(0.2));
     if !sub.is_empty() {
         ui.add_space(6.0);
         ui.label(RichText::new(sub).size(14.5).color(TEXT_DIM));
@@ -77,21 +77,21 @@ fn header(ui: &mut egui::Ui, title: &str, sub: &str) {
 fn big_button(t: &str, fill: Color32, enabled: bool) -> egui::Button<'static> {
     egui::Button::new(bold(t, 16.0).color(if enabled { Color32::BLACK } else { TEXT_DIM }))
         .fill(if enabled { fill } else { Color32::from_rgb(0x1A, 0x24, 0x1D) })
-        .stroke(if enabled { Stroke::new(1.5, fill.gamma_multiply(1.3)) } else { Stroke::NONE })
-        .corner_radius(CornerRadius::same(24))
+        .stroke(if enabled { Stroke::new(1.50_f32, fill.gamma_multiply(1.3)) } else { Stroke::NONE })
+        .corner_radius(CornerRadius::same(10))
         .min_size(Vec2::new(170.0, 46.0))
 }
 fn ghost_button(t: &str) -> egui::Button<'static> {
-    egui::Button::new(bold(t, 14.5).color(TEXT)).fill(BG_CARD_HI).stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(20)).min_size(Vec2::new(0.0, 40.0))
+    egui::Button::new(bold(t, 14.5).color(TEXT)).fill(BG_CARD_HI).stroke(Stroke::new(1.00_f32, BORDER))
+        .corner_radius(CornerRadius::same(9)).min_size(Vec2::new(0.0, 40.0))
 }
 fn chip(ui: &mut egui::Ui, t: &str, col: Color32) {
-    Frame::new().fill(col.gamma_multiply(0.14)).stroke(Stroke::new(1.0, col.gamma_multiply(0.55)))
+    Frame::new().fill(col.gamma_multiply(0.14)).stroke(Stroke::new(1.00_f32, col.gamma_multiply(0.55)))
         .corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| { ui.label(bold(t, 12.5).color(col)); });
+        .show(ui, |ui| { ui.add(egui::Label::new(bold(t, 12.5).color(col)).extend()); });
 }
 fn stat(ui: &mut egui::Ui, label: &str, value: &str, col: Color32) {
-    Frame::new().fill(BG_CARD).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(16))
+    Frame::new().fill(BG_CARD).stroke(Stroke::new(1.00_f32, BORDER)).corner_radius(CornerRadius::same(16))
         .inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
             ui.set_min_width(150.0);
             ui.label(bold(value, 30.0).color(col));
@@ -143,6 +143,7 @@ pub struct App {
     scan_rx: Option<Receiver<Option<Game>>>,
     scanning: bool,
     search: String,
+    library_filter: usize,
     sel: Option<usize>,
     // decompile / build jobs
     job_rx: Option<Receiver<ghidra::Event>>,
@@ -159,6 +160,8 @@ pub struct App {
     project: Option<Project>,
     func_filter: String,
     func_sel: Option<usize>,
+    show_functions: bool,
+    drafts: HashMap<PathBuf,crate::workbench::Draft>,
     tab: CodeTab,
     code: Option<(usize, CodeTab, egui::text::LayoutJob)>,
     fail_filter: String,
@@ -214,15 +217,15 @@ impl App {
         theme(&cc.egui_ctx);
         let mut a = App {
             s: Settings::load(), page: Page::Library, games: Vec::new(), states: HashMap::new(), covers: HashMap::new(),
-            scan_rx: None, scanning: false, search: String::new(), sel: None, job_rx: None, job_game: None,
+            scan_rx: None, scanning: false, search: String::new(), library_filter: 0, sel: None, job_rx: None, job_game: None,
             stage: String::new(), frac: 0.0, log: Vec::new(), show_log: false, cancel: Arc::new(AtomicBool::new(false)),
             then_build: true, build_rx: None, build_prog: (0, 0), project: None, func_filter: String::new(), func_sel: None,
-            tab: CodeTab::C, code: None, fail_filter: String::new(), error_for: None, t_start: Instant::now(), shot_frames: 0,
+            show_functions: false, drafts: HashMap::new(), tab: CodeTab::C, code: None, fail_filter: String::new(), error_for: None, t_start: Instant::now(), shot_frames: 0,
             files: None, file_filter: String::new(), file_sel: Default::default(), extract_rx: None, extract_prog: (0, 0),
             strsym: None, str_filter: String::new(), str_symbols: false,
             hex: None, hex_section: None, hex_goto: String::new(), hex_scroll: None,
             notes: Default::default(), note_draft: String::new(), note_for: None, toast: None, lang: Lang::C,
-            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), names_rx: None, xdk_rx: None, sources_rx: None, conv: HashMap::new(), conv_rx: None, play_secs: 20, play_cancel: Arc::new(AtomicBool::new(false)),
+            play_rx: None, play_for: None, play_report: None, play_frame: None, play_live: None, play_keys: Default::default(), names_rx: None, xdk_rx: None, sources_rx: None, conv: HashMap::new(), conv_rx: None, play_secs: 0, play_cancel: Arc::new(AtomicBool::new(false)),
         };
         a.scan();
         a
@@ -307,7 +310,7 @@ impl App {
                     Ok(dir) => {
                         self.stage = "Decompiled".into();
                         self.open_project(&dir);
-                        if self.then_build { self.start_build(); }
+                        if self.then_build { self.start_build(); self.page = Page::Build; } else { self.page = Page::Code; }
                     }
                     Err(e) => { self.stage = format!("Failed: {}", e); self.log.push(format!("ERROR: {}", e)); self.show_log = true; }
                 }
@@ -318,7 +321,10 @@ impl App {
             let mut fin = None;
             while let Ok(ev) = rx.try_recv() {
                 match ev {
-                    BuildEvent::Log(m) => self.log.push(m),
+                    BuildEvent::Log(m) => {
+                        if !m.contains('\n') && m.len() < 120 { self.stage = m.clone(); }
+                        self.log.push(m);
+                    }
                     BuildEvent::Progress(a, b) => self.build_prog = (a, b),
                     BuildEvent::Finished(r) => fin = Some(r),
                 }
@@ -371,6 +377,7 @@ impl App {
         let (tx, rx) = channel();
         self.build_rx = Some(rx);
         self.build_prog = (0, 0);
+        self.frac = 0.;
         self.lang = lang;
         self.stage = match lang { Lang::C => "Building the C".into(), Lang::Cpp => "Building as C++".into(), Lang::RustC => "Translating to Rust".into() };
         self.log.push(format!("── {} ──", self.stage));
@@ -393,6 +400,8 @@ impl App {
     }
 
     fn open_project(&mut self, dir: &Path) {
+        self.drafts.retain(|_, draft| draft.dirty() || draft.running());
+        self.conv.retain(|(path,_,_),_| path != dir);
         let p = Project::load(dir);
         if !p.sources_known() && Project::exported(dir) {
             let (tx, rx) = channel();
@@ -437,36 +446,27 @@ impl App {
     // ---- sidebar ----------------------------------------------------------------------------------------
     fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("side").exact_width(238.0).resizable(false)
-            .frame(Frame::new().fill(BG_SIDEBAR).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::same(18)))
+            .frame(Frame::new().fill(BG_SIDEBAR).stroke(Stroke::new(1.00_f32, BORDER)).inner_margin(Margin::same(18)))
             .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(52.0), egui::Sense::hover());
-                    let p = ui.painter();
-                    glow(p, r.center(), 46.0, GREEN);
-                    p.circle_filled(r.center(), 24.0, GREEN_DEEP);
-                    p.circle_filled(r.center() - Vec2::new(4.0, 5.0), 17.0, GREEN.gamma_multiply(0.9));
-                    p.circle_stroke(r.center(), 24.0, Stroke::new(2.0, LIME));
-                    p.circle_filled(r.center(), 6.5, BG_SIDEBAR);
-                    p.circle_stroke(r.center(), 6.5, Stroke::new(1.5, LIME));
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.add_space(2.0);
-                        ui.label(bold("XBOX", 27.0).color(TEXT));
-                        ui.label(bold("DECOMP STUDIO", 11.5).color(GREEN));
-                    });
-                });
-                ui.add_space(14.0);
-                let (gr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), egui::Sense::hover());
-                gradient(ui.painter(), gr, GREEN, Color32::TRANSPARENT);
-                ui.add_space(12.0);
+                let compact = ui.available_height() < 680.;
+                let (brand, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if compact {44.} else {64.}), egui::Sense::hover());
+                let p = ui.painter();
+                let c = brand.left_center() + Vec2::new(22.,0.);
+                p.circle_filled(c, 20., GREEN);
+                for sign in [-1.,1.] {
+                    let points = [(-13.,-13.),(-4.,-10.),(12.,12.),(3.,6.)]
+                        .map(|(x,y)| c + Vec2::new(x*sign,y));
+                    p.add(egui::Shape::convex_polygon(points.to_vec(), BG_ROOT, Stroke::NONE));
+                }
+                p.text(c+Vec2::new(32.,-1.),egui::Align2::LEFT_CENTER,"Xbox Studio",egui::FontId::new(22.,egui::FontFamily::Name("bold".into())),TEXT);
+                ui.add_space(8.);
                 let have_game = self.sel.is_some();
                 let have_proj = self.project.is_some();
-                let items = [("🎮   Library", Page::Library, true), ("🔍   Game", Page::Game, have_game),
-                             ("📁   Disc Files", Page::Files, have_game), ("🔢   Hex Inspector", Page::Hex, have_game),
-                             ("📄   Code", Page::Code, have_proj), ("📋   Strings & Symbols", Page::Strings, have_proj),
-                             ("🔨   Build", Page::Build, have_proj), ("⚡   Ghidra Pipeline", Page::Pipeline, true),
-                             ("⚙   Settings", Page::Settings, true)];
+                let items = [("Library", Page::Library, true), ("Game", Page::Game, have_game),
+                             ("Disc Files", Page::Files, have_game), ("Hex Inspector", Page::Hex, have_game),
+                             ("Code", Page::Code, have_proj), ("Strings & Symbols", Page::Strings, have_proj),
+                             ("Build", Page::Build, have_proj), ("Ghidra Pipeline", Page::Pipeline, true),
+                             ("Settings", Page::Settings, true)];
                 // the bottom of the sidebar first, so the page list above can never run under it
                 egui::TopBottomPanel::bottom("side_bottom").frame(Frame::new()).show_separator_line(false).show_inside(ui, |ui| {
                     ui.add_space(8.0);
@@ -479,14 +479,14 @@ impl App {
                     }
                     ui.columns(2, |c| {
                         let w = c[0].available_width();
-                        if c[0].add(ghost_button("📂 Open").min_size(Vec2::new(w, 34.0))).on_hover_text("Open an existing Xbox Studio project folder").clicked() {
+                        if c[0].add(ghost_button("Open").min_size(Vec2::new(w, 34.0))).on_hover_text("Open an existing Xbox Studio project folder").clicked() {
                             if let Some(d) = rfd::FileDialog::new().set_directory(&self.s.projects_dir).pick_folder() {
                                 if Project::exported(&d) { self.open_project(&d); self.page = Page::Code; }
                                 else { self.say("That folder is not a decompiled Xbox Studio project", true); }
                             }
                         }
                         let run = config::ghidra_run(&self.s.ghidra_dir);
-                        if c[1].add_enabled(run.is_some(), ghost_button("🐉 Ghidra").min_size(Vec2::new(w, 34.0))).on_hover_text("Open the Ghidra window (with this game's project when there is one)").clicked() {
+                        if c[1].add_enabled(run.is_some(), ghost_button("Ghidra").min_size(Vec2::new(w, 34.0))).on_hover_text("Open the Ghidra window (with this game's project when there is one)").clicked() {
                             let mut cmd = crate::plat::cmd(run.unwrap());
                             if let Some(p) = &self.project { let gpr = p.dir.join("ghidra").join("game.gpr"); if gpr.is_file() { cmd.arg(gpr); } }
                             let _ = cmd.spawn();
@@ -501,19 +501,27 @@ impl App {
                     });
                 });
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for (label, page, enabled) in items {
-                        let active = self.page == page;
-                        let txt = if active { bold(label, 15.5).color(Color32::WHITE) } else { RichText::new(label).size(15.5).color(if enabled { TEXT_DIM } else { TEXT_DIM.gamma_multiply(0.4) }) };
-                        let b = egui::Button::new(txt).fill(if active { Color32::from_rgb(0x12, 0x2A, 0x17) } else { Color32::TRANSPARENT })
-                            .stroke(if active { Stroke::new(1.0, GREEN.gamma_multiply(0.5)) } else { Stroke::NONE })
-                            .corner_radius(CornerRadius::same(14)).min_size(Vec2::new(ui.available_width(), 36.0));
-                        let r = ui.add_enabled(enabled, b);
-                        if active {
-                            let rr = egui::Rect::from_min_size(r.rect.left_top() + Vec2::new(-18.0, 8.0), Vec2::new(4.0, r.rect.height() - 16.0));
-                            ui.painter().rect_filled(rr, CornerRadius::same(2), GREEN);
+                    if compact { ui.spacing_mut().item_spacing.y = 3.; }
+                    for (index, (label, page, enabled)) in items.into_iter().enumerate() {
+                        if let Some(group) = match index { 0=>Some("COLLECTION"), 1=>Some("WORKSPACE"), 7=>Some("TOOLS"), _=>None } {
+                            if index > 0 { ui.add_space(if compact {5.} else {12.}); }
+                            ui.horizontal(|ui| { ui.add_space(12.); ui.label(bold(group,10.5).color(TEXT_DIM)); });
                         }
-                        if r.clicked() { self.page = page; }
-                        ui.add_space(1.0);
+                        let active = self.page == page;
+                        let (r,response) = ui.allocate_exact_size(Vec2::new(ui.available_width(),if compact {31.} else {38.}), if enabled {egui::Sense::click()} else {egui::Sense::hover()});
+                        let p = ui.painter();
+                        if active || (enabled && response.hovered()) {
+                            p.rect_filled(r,8,if active {GREEN_DEEP} else {BG_CARD_HI});
+                        }
+                        let color = if active {GREEN} else if enabled {TEXT} else {Color32::from_rgb(124,135,152)};
+                        let c = r.left_center()+Vec2::new(21.,0.);
+                        nav_icon(p,c,page,color);
+                        p.text(c+Vec2::new(21.,0.),egui::Align2::LEFT_CENTER,label,egui::FontId::proportional(15.),color);
+                        if enabled {
+                            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.page = page; }
+                        } else {
+                            response.on_hover_text(if index < 4 {"Select a game in Library"} else {"Open a decompiled project"});
+                        }
                     }
                 });
             });
@@ -522,12 +530,13 @@ impl App {
     // ---- library ----------------------------------------------------------------------------------------
     fn library(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.vertical(|ui| header(ui, "Your Xbox games", &format!("From {}  ·  pick a game to see inside it and decompile it", self.s.games_dir)));
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            ui.label(bold("Game library",32.).color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(ghost_button("⟳  Rescan")).clicked() { self.scan(); }
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍  Search games").desired_width(240.0).margin(Margin::symmetric(12, 10)));
+                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search games or title ID").desired_width(214.).margin(Margin::symmetric(12,10)));
             });
         });
+        ui.add_space(10.);
         if self.games.is_empty() {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -539,22 +548,55 @@ impl App {
             });
             return;
         }
-        let q = self.search.to_lowercase();
-        let shown: Vec<usize> = (0..self.games.len()).filter(|&i| {
+        let count = self.games.len();
+        let exported = self.games.iter().filter(|g| self.states.get(&g.path).is_some_and(|s|s.exported)).count();
+        let built = self.games.iter().filter(|g| self.states.get(&g.path).is_some_and(|s|s.build.is_some())).count();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 22.;
+            for (index,(label,n)) in [("All games",count),("Decompiled",exported),("Build reports",built)].into_iter().enumerate() {
+                let on = self.library_filter == index;
+                let r = ui.add(egui::Label::new(bold(format!("{label}  {n}"),14.).color(if on {GREEN} else {TEXT_DIM})).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() { self.library_filter = index; }
+                if on || r.hovered() {
+                    ui.painter().hline(r.rect.x_range(), r.rect.bottom()+8., Stroke::new(2.0_f32,GREEN));
+                }
+            }
+            if ui.available_width()>250. {
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
+                    ui.add(egui::Label::new(RichText::new(&self.s.games_dir).size(13.).color(TEXT_DIM)).truncate()).on_hover_text(&self.s.games_dir);
+                });
+            }
+        });
+        ui.add_space(17.);
+        let q = self.search.trim().to_lowercase();
+        let shown: Vec<usize> = (0..count).filter(|&i| {
             let g = &self.games[i];
-            q.is_empty() || g.info.title.to_lowercase().contains(&q) || g.info.title_id_text().to_lowercase().contains(&q)
+            let state = self.states.get(&g.path);
+            let pass = match self.library_filter {
+                1 => state.is_some_and(|s|s.exported),
+                2 => state.is_some_and(|s|s.build.is_some()),
+                _ => true,
+            };
+            pass && (q.is_empty() || g.info.title.to_lowercase().contains(&q) || g.info.title_id_text().to_lowercase().contains(&q))
         }).collect();
+        if shown.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label("No games match these filters.");
+                if ui.add(ghost_button("Show all games")).clicked() {self.library_filter=0; self.search.clear();}
+            });
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let w = 214.0;
-            let cols = ((ui.available_width() + 18.0) / (w + 18.0)).floor().max(1.0) as usize;
+            let width = ui.available_width()-10.;
+            let gap = 18.;
+            let cols = ((width+gap)/220.).floor().max(1.) as usize;
+            let w = ((width+gap)/cols as f32-gap).floor();
+            ui.spacing_mut().item_spacing = Vec2::splat(gap);
             for row in shown.chunks(cols) {
                 ui.horizontal(|ui| {
                     for &i in row {
-                        if self.game_card(ui, i, w) { self.select_game(i); }
-                        ui.add_space(4.0);
+                        if self.game_card(ui,i,w) { self.select_game(i); }
                     }
                 });
-                ui.add_space(14.0);
             }
         });
     }
@@ -562,47 +604,46 @@ impl App {
     fn game_card(&mut self, ui: &mut egui::Ui, i: usize, w: f32) -> bool {
         let g = &self.games[i];
         let st = self.states.get(&g.path);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 318.0), egui::Sense::click());
-        let hover = resp.hovered();
-        let p = ui.painter_at(rect.expand(30.0));
-        if hover { glow(&p, rect.center(), w * 0.8, GREEN); }
-        p.rect(rect, CornerRadius::same(18), if hover { BG_CARD_HI } else { BG_CARD },
-               Stroke::new(if hover { 2.0 } else { 1.0 }, if hover { GREEN } else { BORDER }), egui::StrokeKind::Inside);
-        let art = egui::Rect::from_min_size(rect.left_top() + Vec2::new(14.0, 14.0), Vec2::splat(w - 28.0));
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w,w+91.),egui::Sense::click());
+        let hover = resp.hovered() || resp.has_focus();
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect,13,if hover {BG_CARD_HI} else {BG_CARD});
+        let art = egui::Rect::from_min_size(rect.min, Vec2::splat(w));
+        let corners = CornerRadius {nw:13,ne:13,sw:0,se:0};
         if let Some(t) = self.covers.get(&g.path) {
-            egui::Image::new(egui::load::SizedTexture::new(t.id(), art.size())).corner_radius(CornerRadius::same(12)).paint_at(ui, art);
+            egui::Image::new(egui::load::SizedTexture::new(t.id(), art.size())).corner_radius(corners).paint_at(ui, art);
         } else {
-            p.rect_filled(art, CornerRadius::same(12), BG_INPUT);
-            p.text(art.center(), egui::Align2::CENTER_CENTER, "🎮", egui::FontId::proportional(48.0), TEXT_DIM);
+            p.rect_filled(art,corners,BG_INPUT);
+            p.circle_stroke(art.center(),w*0.26,Stroke::new(2.0_f32,BORDER));
+            p.circle_stroke(art.center(),w*0.07,Stroke::new(3.0_f32,GREEN));
         }
-        // badge on the art: where the game is from
-        let src = g.sources();
-        let badge = egui::Rect::from_min_size(art.left_top() + Vec2::new(8.0, 8.0), Vec2::new(16.0 + 7.6 * src.len() as f32, 22.0));
-        p.rect_filled(badge, CornerRadius::same(11), Color32::from_black_alpha(190));
-        p.text(badge.center(), egui::Align2::CENTER_CENTER, src, egui::FontId::new(11.0, egui::FontFamily::Name("bold".into())), LIME);
-        let mut y = art.bottom() + 12.0;
-        let title = if g.info.title.chars().count() > 22 { format!("{}…", g.info.title.chars().take(21).collect::<String>()) } else { g.info.title.clone() };
-        p.text(egui::pos2(rect.left() + 16.0, y), egui::Align2::LEFT_TOP, title, egui::FontId::new(16.5, egui::FontFamily::Name("bold".into())), TEXT);
-        y += 24.0;
-        p.text(egui::pos2(rect.left() + 16.0, y), egui::Align2::LEFT_TOP, format!("{}  ·  XDK {}", g.info.title_id_text(), g.info.xdk()),
-               egui::FontId::proportional(12.5), TEXT_DIM);
-        y += 22.0;
-        let (txt, col) = match st {
+        let font = |size|egui::FontId::new(size,egui::FontFamily::Name("bold".into()));
+        let src = p.layout_no_wrap(g.sources(),font(10.5),TEXT);
+        let badge = egui::Rect::from_min_size(art.left_top()+Vec2::splat(11.),src.size()+Vec2::new(16.,8.));
+        p.rect_filled(badge,6,Color32::from_black_alpha(185));
+        p.galley(badge.min+Vec2::new(8.,4.),src,TEXT);
+        let origin = art.left_bottom()+Vec2::new(14.,10.);
+        let mut job = egui::text::LayoutJob::simple(g.info.title.clone(),font(15.),TEXT,w-28.);
+        job.wrap.max_rows=2;
+        job.wrap.break_anywhere=false;
+        p.galley(origin,p.layout_job(job),TEXT);
+        let (status,color) = match st {
             Some(s) if s.build.is_some() => {
                 let b = s.build.as_ref().unwrap();
-                (format!("✔ BUILT  {}%", b.ok * 100 / b.total.max(1)), GREEN)
-            }
-            Some(s) if s.exported => (format!("✔ {} FUNCTIONS", s.functions), LIME),
-            _ => ("NOT DECOMPILED".to_string(), TEXT_DIM),
+                (format!("{}% built",b.ok*100/b.total.max(1)),GREEN)
+            },
+            Some(s) if s.exported => (format!("{} functions",s.functions),LIME),
+            _ => ("Game only".into(),TEXT_DIM),
         };
-        let pill = egui::Rect::from_min_size(egui::pos2(rect.left() + 14.0, y), Vec2::new(w - 28.0, 24.0));
-        p.rect(pill, CornerRadius::same(12), col.gamma_multiply(0.12), Stroke::new(1.0, col.gamma_multiply(0.5)), egui::StrokeKind::Inside);
-        p.text(pill.center(), egui::Align2::CENTER_CENTER, txt, egui::FontId::new(11.5, egui::FontFamily::Name("bold".into())), col);
+        let y = rect.bottom()-21.;
+        p.text(egui::pos2(origin.x,y),egui::Align2::LEFT_CENTER,g.info.title_id_text(),egui::FontId::monospace(12.),TEXT_DIM);
+        let label = p.text(egui::pos2(rect.right()-14.,y),egui::Align2::RIGHT_CENTER,status,egui::FontId::proportional(13.),color);
+        p.circle_filled(label.left_center()-Vec2::new(9.,0.),3.,color);
+        p.rect_stroke(rect,13,if hover {Stroke::new(2.0_f32,GREEN)} else {Stroke::new(1.0_f32,BORDER)},egui::StrokeKind::Inside);
         if self.job_game == Some(i) {
-            let bar = egui::Rect::from_min_size(egui::pos2(rect.left() + 14.0, rect.bottom() - 8.0), Vec2::new((w - 28.0) * self.frac, 3.0));
-            p.rect_filled(bar, CornerRadius::same(2), GREEN);
+            p.hline(origin.x..=origin.x+(w-28.)*self.frac,rect.bottom()-5.,Stroke::new(3.0_f32,GREEN));
         }
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{} · XDK {}",g.info.title,g.info.xdk())).clicked()
     }
 
     // ---- game page --------------------------------------------------------------------------------------
@@ -621,10 +662,9 @@ impl App {
             let hero = card().fill(BG_CARD).inner_margin(Margin::same(24));
             hero.show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let r = ui.max_rect();
-                glow(ui.painter(), r.left_top() + Vec2::new(130.0, 120.0), 260.0, GREEN);
+
                 ui.horizontal(|ui| {
-                    let art = Vec2::splat(220.0);
+                    let art = Vec2::splat((page_w*0.24).clamp(144.,220.));
                     if let Some(t) = self.covers.get(&g.path) {
                         ui.add(egui::Image::new(egui::load::SizedTexture::new(t.id(), art)).corner_radius(CornerRadius::same(16)));
                     } else {
@@ -633,7 +673,7 @@ impl App {
                     }
                     ui.add_space(18.0);
                     ui.vertical(|ui| {
-                        ui.label(bold(&x.title, 36.0).color(TEXT));
+                        ui.label(bold(&x.title, if page_w < 820. {26.} else {32.}).color(TEXT));
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             chip(ui, &x.title_id_text(), GREEN);
@@ -649,83 +689,99 @@ impl App {
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
                             let playing = self.play_rx.is_some();
-                            if ui.add_enabled(!playing, big_button("▶  Play", LIME, !playing))
+                            if ui.add_enabled(!playing, big_button("▶  Play", GREEN, !playing))
                                 .on_hover_text("Run the game on Xbox Studio's own runtime (no emulator) and report how far it gets").clicked() {
                                 self.start_play(i);
                             }
-                            egui::ComboBox::from_id_salt("play_secs").width(64.0).selected_text(format!("{} s", self.play_secs)).show_ui(ui, |ui| {
-                                for s in [10u32, 20, 60, 300] { ui.selectable_value(&mut self.play_secs, s, format!("{s} s")); }
+                            ui.add_enabled_ui(!playing, |ui| {
+                                let duration = if self.play_secs == 0 { "Until stopped".to_owned() } else { format!("{} s", self.play_secs) };
+                                egui::ComboBox::from_id_salt("play_secs").width(126.).selected_text(duration).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.play_secs, 0, "Until stopped");
+                                    for s in [10u32, 20, 60, 300] { ui.selectable_value(&mut self.play_secs, s, format!("{s} s")); }
+                                });
                             });
-                            ui.label(RichText::new("native runtime · no emulator").size(12.0).color(TEXT_DIM));
+                            ui.label(RichText::new("Native runtime").size(12.0).color(TEXT_DIM));
                         });
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let busy = self.busy();
-                            let label = if exported { "⚡  Decompile again" } else { "⚡  Decompile & Build" };
-                            if ui.add_enabled(!busy && config::headless(&self.s.ghidra_dir).is_some(), big_button(label, GREEN, !busy)).clicked() {
-                                self.then_build = true;
-                                self.start_decompile(i);
-                            }
-                            if exported {
-                                if ui.add(ghost_button("📄  Browse the code")).clicked() {
-                                    if self.project.as_ref().map(|p| p.dir != dir).unwrap_or(true) { self.open_project(&dir); }
-                                    self.page = Page::Code;
-                                }
-                                if ui.add_enabled(!busy, ghost_button("🔨  Build")).clicked() {
-                                    if self.project.as_ref().map(|p| p.dir != dir).unwrap_or(true) { self.open_project(&dir); }
-                                    self.start_build();
-                                    self.page = Page::Build;
-                                }
-                            }
-                            if dir.is_dir() && ui.add(ghost_button("📂  Folder")).clicked() {
-                                crate::plat::open(&dir);
-                            }
-                            if dir.join("ghidra").join("game.gpr").is_file() {
-                                if let Some(run) = config::ghidra_run(&self.s.ghidra_dir) {
-                                    if ui.add(ghost_button("Open in Ghidra")).clicked() {
-                                        let _ = crate::plat::cmd(run).arg(dir.join("ghidra").join("game.gpr")).spawn();
-                                    }
-                                }
-                            }
-                        });
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.add(ghost_button("📁  Disc files")).clicked() { self.page = Page::Files; }
-                            if ui.add(ghost_button("🔢  Hex")).clicked() { self.page = Page::Hex; }
-                            if ui.add(ghost_button("💾  Save XBE…")).clicked() { self.save_xbe(false); }
-                            if ui.add(ghost_button("💾  Save as PE…")).on_hover_text("The game.exe Ghidra gets: opens in any PE tool (IDA, x32dbg, Binary Ninja)").clicked() { self.save_xbe(true); }
-                            if exported {
-                                if ui.add_enabled(!self.busy(), ghost_button("➕  C++")).on_hover_text("Build the code as a C++ project (export/cpp)").clicked() {
-                                    if self.project.as_ref().map(|p| p.dir != dir).unwrap_or(true) { self.open_project(&dir); }
-                                    self.start_build_lang(Lang::Cpp);
-                                    self.page = Page::Build;
-                                }
-                                let rust_ok = crate::rust::c2rust().is_some();
-                                if ui.add_enabled(!self.busy() && rust_ok, ghost_button("➕  Rust")).on_hover_text(if rust_ok { "Translate the C to Rust with c2rust (export/rust)" } else { "c2rust is not installed" }).clicked() {
-                                    if self.project.as_ref().map(|p| p.dir != dir).unwrap_or(true) { self.open_project(&dir); }
-                                    self.start_build_lang(Lang::RustC);
-                                    self.page = Page::Build;
-                                }
-                            }
-                        });
-                        if config::headless(&self.s.ghidra_dir).is_none() {
-                            ui.label(RichText::new("Ghidra was not found: set its folder in Settings").color(AMBER));
-                        }
-                        if self.job_game == Some(i) || (self.build_rx.is_some() && self.project.as_ref().map(|p| p.dir == dir).unwrap_or(false)) {
-                            ui.add_space(12.0);
-                            let frac = if self.build_rx.is_some() && self.build_prog.1 > 0 { self.build_prog.0 as f32 / self.build_prog.1 as f32 } else { self.frac };
-                            ui.add(egui::ProgressBar::new(frac).desired_width(520.0).desired_height(12.0).fill(GREEN).corner_radius(CornerRadius::same(6)));
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new(&self.stage).color(TEXT));
-                                if self.job_rx.is_some() && ui.small_button("Cancel").clicked() { self.cancel.store(true, Ordering::Relaxed); }
-                            });
-                        } else if !self.stage.is_empty() && self.project.as_ref().map(|p| p.dir == dir).unwrap_or(false) {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(&self.stage).color(if self.stage.starts_with("Fail") || self.stage.starts_with("Build failed") { RED } else { GREEN }));
-                        }
                     });
                 });
+                ui.add_space(4.);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let busy = self.busy();
+                    let ready = config::headless(&self.s.ghidra_dir).is_some();
+                    let label = if exported { "Rebuild C" } else { "Decompile & Build C" };
+                    let enabled = !busy && (exported || ready);
+                    if ui.add_enabled(enabled, big_button(label, GREEN, enabled))
+                        .on_hover_text("Build a 32-bit library from the exported functions. Play runs the original XBE.")
+                        .clicked() {
+                        if exported {
+                            self.open_project(&dir);
+                            self.start_build();
+                            self.page = Page::Build;
+                        } else {
+                            self.then_build = true;
+                            self.start_decompile(i);
+                        }
+                    }
+                    if exported && ui.add(ghost_button("Browse code")).clicked() {
+                        if self.project.as_ref().map(|p| p.dir != dir).unwrap_or(true) { self.open_project(&dir); }
+                        self.page = Page::Code;
+                    }
+                    if ui.add_enabled(!busy && ready, ghost_button(if exported { "Decompile again" } else { "Decompile only" }))
+                        .on_hover_text("Run Ghidra and open the exported code. Previous exports are backed up in the project.")
+                        .clicked() {
+                        self.then_build = false;
+                        self.start_decompile(i);
+                    }
+                    if dir.is_dir() && ui.add(ghost_button("Project folder")).clicked() {
+                        crate::plat::open(&dir);
+                    }
+                    if dir.join("ghidra").join("game.gpr").is_file() {
+                        if let Some(run) = config::ghidra_run(&self.s.ghidra_dir) {
+                            if ui.add(ghost_button("Open in Ghidra")).clicked() {
+                                let _ = crate::plat::cmd(run).arg(dir.join("ghidra").join("game.gpr")).spawn();
+                            }
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(ghost_button("Disc files")).clicked() { self.page = Page::Files; }
+                    if ui.add(ghost_button("Hex")).clicked() { self.page = Page::Hex; }
+                    if ui.add(ghost_button("Save XBE…")).clicked() { self.save_xbe(false); }
+                    if ui.add(ghost_button("Save as PE…")).on_hover_text("The game.exe Ghidra gets: opens in any PE tool (IDA, x32dbg, Binary Ninja)").clicked() { self.save_xbe(true); }
+                    if exported {
+                        if ui.add_enabled(!self.busy(), ghost_button("Build C++")).on_hover_text("Build the code as a C++ project (export/cpp)").clicked() {
+                            if self.project.as_ref().map(|p| p.dir != dir).unwrap_or(true) { self.open_project(&dir); }
+                            self.start_build_lang(Lang::Cpp);
+                            self.page = Page::Build;
+                        }
+                        let rust_ok = crate::rust::c2rust().is_some();
+                        if ui.add_enabled(!self.busy() && rust_ok, ghost_button("Build Rust")).on_hover_text(if rust_ok { "Translate the C to Rust with c2rust (export/rust)" } else { "c2rust is not installed" }).clicked() {
+                            if self.project.as_ref().map(|p| p.dir != dir).unwrap_or(true) { self.open_project(&dir); }
+                            self.start_build_lang(Lang::RustC);
+                            self.page = Page::Build;
+                        }
+                    }
+                });
+                if g.info.title_id == 0x45410079 &&
+                    ui.checkbox(&mut self.s.bond_short_intro, "Shorten 007 opening films").changed() { self.s.save(); }
+                if config::headless(&self.s.ghidra_dir).is_none() {
+                    ui.label(RichText::new("Ghidra was not found: set its folder in Settings").color(AMBER));
+                }
+                if self.job_game == Some(i) || (self.build_rx.is_some() && self.project.as_ref().map(|p| p.dir == dir).unwrap_or(false)) {
+                    ui.add_space(12.0);
+                    let frac = if self.build_rx.is_some() && self.build_prog.1 > 0 { self.build_prog.0 as f32 / self.build_prog.1 as f32 } else { self.frac };
+                    ui.add(egui::ProgressBar::new(frac).desired_width(520.0).desired_height(12.0).fill(GREEN).corner_radius(CornerRadius::same(6)));
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(&self.stage).color(TEXT));
+                        if self.busy() && ui.small_button("Cancel").clicked() { self.cancel.store(true, Ordering::Relaxed); }
+                    });
+                } else if !self.stage.is_empty() && self.project.as_ref().map(|p| p.dir == dir).unwrap_or(false) {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&self.stage).color(if self.stage.starts_with("Fail") || self.stage.starts_with("Build failed") { RED } else { GREEN }));
+                }
             });
             ui.add_space(16.0);
             self.play_card(ui, &g);
@@ -833,15 +889,25 @@ impl App {
         }
         let Some(p) = &self.project else { return };
         let title = format!("{}  ·  {}", p.manifest.title, p.manifest.title_id);
+        let editing = self.tab == CodeTab::Edit && self.func_sel.is_some();
+        if editing {
+            ui.horizontal(|ui| {
+                if ui.add(ghost_button(if self.show_functions {"Hide functions"} else {"Functions"})).clicked() {
+                    self.show_functions = !self.show_functions;
+                }
+                ui.label(RichText::new(&title).color(TEXT_DIM));
+            });
+            ui.add_space(8.);
+        } else { header(ui,"Code",&title); }
+        if !editing || self.show_functions {
         let q = self.func_filter.to_lowercase();
         let list: Vec<usize> = (0..p.functions.len()).filter(|&i| {
             q.is_empty() || p.functions[i].name.to_lowercase().contains(&q) || p.functions[i].address.to_lowercase().contains(&q)
                 || p.source_of(&p.functions[i]).is_some_and(|s| s.0.to_lowercase().contains(&q))
         }).collect();
-        header(ui, "Code", &title);
         let mut pick = None;
         egui::SidePanel::left("funcs").resizable(true).default_width(330.0).min_width(240.0)
-            .frame(Frame::new().fill(BG_CARD).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, BORDER)))
+            .frame(Frame::new().fill(BG_CARD).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(12)).stroke(Stroke::new(1.00_f32, BORDER)))
             .show_inside(ui, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.func_filter).hint_text("🔍  Function, address or source file").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)));
                 ui.label(RichText::new(format!("{} functions", list.len())).size(12.0).color(TEXT_DIM));
@@ -859,7 +925,8 @@ impl App {
                     }
                 });
             });
-        if let Some(i) = pick { self.func_sel = Some(i); self.code = None; self.error_for = None; }
+        if let Some(i) = pick { self.func_sel = Some(i); self.code = None; self.error_for = None; self.show_functions=false; }
+        }
         let p = self.project.as_ref().unwrap();
         let Some(fi) = self.func_sel else {
             ui.centered_and_justified(|ui| { ui.label(bold("Pick a function on the left", 20.0).color(TEXT_DIM)); });
@@ -872,8 +939,8 @@ impl App {
             self.note_for = Some(f.address.clone());
         }
         let mut want: Option<CodeTab> = None;
-        if ui.available_width() > 760.0 { egui::SidePanel::right("details").resizable(true).default_width(270.0).min_width(220.0)
-            .frame(Frame::new().fill(BG_CARD).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(14)).stroke(Stroke::new(1.0, BORDER)))
+        if self.tab != CodeTab::Edit && ui.available_width() > 760.0 { egui::SidePanel::right("details").resizable(true).default_width(270.0).min_width(220.0)
+            .frame(Frame::new().fill(BG_CARD).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(14)).stroke(Stroke::new(1.00_f32, BORDER)))
             .show_inside(ui, |ui| {
                 ui.label(bold("Function", 16.0).color(TEXT));
                 ui.add_space(4.0);
@@ -896,7 +963,7 @@ impl App {
                     t => ("", self.conv.get(&(p.dir.clone(), f.name.clone(), t)).and_then(|r| r.as_ref().ok()).map(|r| r.0.clone())),
                 };
                 let ext = if ext.is_empty() { if self.tab == CodeTab::Cpp { "cpp" } else { "rs" } } else { ext };
-                if ui.add_enabled(text.is_some(), ghost_button(&format!("💾  Save .{}…", ext)).min_size(Vec2::new(w, 34.0))).clicked() {
+                if ui.add_enabled(text.is_some(), ghost_button(&format!("Save .{}…", ext)).min_size(Vec2::new(w, 34.0))).clicked() {
                     if let Some(to) = rfd::FileDialog::new().set_file_name(format!("{}.{}", f.name, ext)).save_file() {
                         let ok = std::fs::write(&to, text.unwrap_or_default()).is_ok();
                         self.toast = Some((if ok { format!("Saved {}", to.display()) } else { "Could not save".into() }, Instant::now(), !ok));
@@ -944,6 +1011,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             {
                 for (t, label, tip) in [(CodeTab::C, "C", "The function as Ghidra decompiled it"),
+                                        (CodeTab::Edit, "Recompile", "Edit C and compare x86 instructions with the original function"),
                                         (CodeTab::Cpp, "C to C++", "Convert this function's C to C++ (checked with g++)"),
                                         (CodeTab::Rust, "C to Rust", "Translate this function's C to Rust with c2rust"),
                                         (CodeTab::Asm, "Assembly", "The function's machine code")] {
@@ -952,6 +1020,7 @@ impl App {
                         .fill(if on { GREEN } else { BG_CARD_HI }).corner_radius(CornerRadius::same(16)).min_size(Vec2::new(80.0, 34.0));
                     if ui.add(b).on_hover_text(tip).clicked() { self.tab = t; self.code = None; }
                 }
+                if self.tab == CodeTab::Edit {return;}
                 let text = match self.tab {
                     CodeTab::C => Some(p.c_of(&f)),
                     CodeTab::Asm => Some(p.asm_of(&f)),
@@ -960,8 +1029,8 @@ impl App {
                 if ui.add_enabled(text.is_some(), ghost_button("📋  Copy")).clicked() {
                     ui.ctx().copy_text(text.clone().unwrap_or_default());
                 }
-                let ext = match self.tab { CodeTab::C => "c", CodeTab::Cpp => "cpp", CodeTab::Rust => "rs", CodeTab::Asm => "asm" };
-                if ui.add_enabled(text.is_some(), ghost_button("💾  Save")).on_hover_text(format!("Save as {}.{}", f.name, ext)).clicked() {
+                let ext = match self.tab { CodeTab::C => "c", CodeTab::Cpp => "cpp", CodeTab::Rust => "rs", CodeTab::Asm => "asm", CodeTab::Edit => "c" };
+                if ui.add_enabled(text.is_some(), ghost_button("Save")).on_hover_text(format!("Save as {}.{}", f.name, ext)).clicked() {
                     if let Some(to) = rfd::FileDialog::new().set_file_name(format!("{}.{}", f.name, ext)).save_file() {
                         let ok = std::fs::write(&to, text.unwrap_or_default()).is_ok();
                         self.toast = Some((if ok { format!("Saved {}", to.display()) } else { "Could not save".into() }, Instant::now(), !ok));
@@ -969,9 +1038,19 @@ impl App {
                 }
             }
         });
+        if self.tab == CodeTab::Edit {
+            let busy = self.busy() || self.conv_rx.is_some();
+            let error = self.error_for.as_ref().filter(|(n,_)| *n==f.name).map(|(_,e)|e.as_str());
+            if crate::workbench::panel(ui, p, &f, &mut self.drafts, busy, error) {
+                self.conv.retain(|(dir,_,_),_| *dir != p.dir);
+                self.code = None;
+                self.error_for = None;
+            }
+            return;
+        }
         if let Some((name, err)) = &self.error_for {
             if *name == f.name {
-                Frame::new().fill(RED.gamma_multiply(0.1)).stroke(Stroke::new(1.0, RED.gamma_multiply(0.5))).corner_radius(CornerRadius::same(12))
+                Frame::new().fill(RED.gamma_multiply(0.1)).stroke(Stroke::new(1.00_f32, RED.gamma_multiply(0.5))).corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(12)).show(ui, |ui| {
                         ui.label(bold("Does not compile yet", 14.0).color(RED));
                         ui.label(RichText::new(err).monospace().size(12.0).color(TEXT));
@@ -1009,7 +1088,7 @@ impl App {
                 }
                 Some(Err(e)) => {
                     let e = e.clone();
-                    Frame::new().fill(RED.gamma_multiply(0.1)).stroke(Stroke::new(1.0, RED.gamma_multiply(0.5))).corner_radius(CornerRadius::same(12))
+                    Frame::new().fill(RED.gamma_multiply(0.1)).stroke(Stroke::new(1.00_f32, RED.gamma_multiply(0.5))).corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::same(12)).show(ui, |ui| {
                             ui.label(bold(format!("Not converted to {}", lang), 14.0).color(RED));
                             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| { ui.label(RichText::new(e).monospace().size(12.0).color(TEXT)); });
@@ -1019,7 +1098,7 @@ impl App {
                 }
                 Some(Ok((_, Some(err)))) => {
                     let first: String = err.lines().filter(|l| l.contains("error")).take(4).collect::<Vec<_>>().join("\n");
-                    Frame::new().fill(AMBER.gamma_multiply(0.1)).stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5))).corner_radius(CornerRadius::same(12))
+                    Frame::new().fill(AMBER.gamma_multiply(0.1)).stroke(Stroke::new(1.00_f32, AMBER.gamma_multiply(0.5))).corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::same(10)).show(ui, |ui| {
                             ui.label(bold("g++ does not compile this yet", 13.0).color(AMBER));
                             ui.label(RichText::new(first).monospace().size(11.5).color(TEXT));
@@ -1043,7 +1122,7 @@ impl App {
             };
             self.code = Some((fi, self.tab, job));
         }
-        Frame::new().fill(BG_CODE).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(14))
+        Frame::new().fill(BG_CODE).stroke(Stroke::new(1.00_f32, BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                     if let Some((_, _, job)) = &self.code { ui.label(job.clone()); }
@@ -1063,7 +1142,7 @@ impl App {
                 let on = self.lang == l;
                 let have = BuildReport::load_lang(&dir, l).is_some();
                 let b = egui::Button::new(bold(format!("{}{}", label, if have { "  ✔" } else { "" }), 15.0).color(if on { Color32::BLACK } else { TEXT }))
-                    .fill(if on { GREEN } else { BG_CARD_HI }).corner_radius(CornerRadius::same(18)).min_size(Vec2::new(120.0, 38.0));
+                    .fill(if on { GREEN } else { BG_CARD_HI }).corner_radius(CornerRadius::same(13)).min_size(Vec2::new(120.0, 38.0));
                 if ui.add(b).clicked() && self.build_rx.is_none() { self.lang = l; }
             }
         });
@@ -1075,8 +1154,8 @@ impl App {
             let running = self.build_rx.is_some();
             let label = match (lang, rep.is_some()) {
                 (Lang::RustC, false) => "⚙  Translate to Rust", (Lang::RustC, true) => "⚙  Translate again",
-                (Lang::Cpp, false) => "🔨  Build as C++", (Lang::Cpp, true) => "🔨  Build C++ again",
-                (_, false) => "🔨  Build", (_, true) => "🔨  Build again",
+                (Lang::Cpp, false) => "Build as C++", (Lang::Cpp, true) => "Build C++ again",
+                (_, false) => "Build C", (_, true) => "Rebuild C",
             };
             let can = !self.busy() && (lang != Lang::RustC || rust_ok);
             if ui.add_enabled(can, big_button(label, GREEN, !running)).clicked() {
@@ -1094,11 +1173,15 @@ impl App {
                 let (a, b) = self.build_prog;
                 ui.vertical(|ui| {
                     ui.add(egui::ProgressBar::new(if b > 0 { a as f32 / b as f32 } else { 0.0 }).desired_width(380.0).fill(GREEN).corner_radius(CornerRadius::same(6)));
-                    ui.label(RichText::new(format!("{} of {} functions", a, b)).color(TEXT_DIM));
+                    let progress = if b == 0 { self.stage.clone() } else { format!("{} of {} functions", a, b) };
+                    ui.label(RichText::new(progress).color(TEXT_DIM));
                 });
             }
         });
         ui.add_space(14.0);
+        if lang != Lang::RustC {
+            ui.label(RichText::new("Build creates libgame.a from the functions that compile. Play uses the original XBE.").color(TEXT_DIM));
+        }
         let Some(r) = rep else {
             ui.label(RichText::new(match lang {
                 Lang::C => "Not built yet.",
@@ -1115,6 +1198,7 @@ impl App {
         }
         ui.horizontal(|ui| {
             stat(ui, if lang == Lang::RustC { "now Rust" } else { "compile" }, &format!("{}%", r.ok * 100 / r.total.max(1)), GREEN);
+            if lang != Lang::RustC { stat(ui, "reused", &r.reused.to_string(), GREEN); }
             stat(ui, "functions OK", &r.ok.to_string(), LIME);
             stat(ui, "fail", &r.failed.len().to_string(), if r.failed.is_empty() { GREEN } else { AMBER });
             stat(ui, "not decompiled", &r.not_decompiled.to_string(), TEXT_DIM);
@@ -1138,20 +1222,30 @@ impl App {
                 for f in &fails[range] {
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::new(RichText::new(&f.name).monospace().color(GREEN)).fill(Color32::TRANSPARENT)).clicked() {
-                            open = Some((f.name.clone(), f.error.clone()));
+                            open = Some((f.c_file.clone(), f.error.clone()));
                         }
                         let first = f.error.lines().next().unwrap_or("").to_string();
                         ui.label(RichText::new(first).size(12.5).color(TEXT_DIM));
                     });
                 }
             });
-            if let Some((n, e)) = open { self.open_function(&n); self.error_for = Some((n, e)); }
+            if let Some((file, e)) = open {
+                if let Some((i,f)) = self.project.as_ref().and_then(|p|p.functions.iter().enumerate().find(|(_,f)|f.c_file == file)) {
+                    self.func_sel = Some(i);
+                    self.code = None;
+                    self.show_functions=false;
+                    self.tab = if lang == Lang::C {CodeTab::Edit} else {CodeTab::C};
+                    self.page = Page::Code;
+                    self.error_for = Some((f.name.clone(), e));
+                }
+            }
         });
     }
 
     // ---- settings ---------------------------------------------------------------------------------------
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         header(ui, "Settings", "Where Ghidra, your games and the projects are");
+        egui::ScrollArea::vertical().show(ui, |ui| {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width().min(820.0));
             let mut changed = false;
@@ -1197,12 +1291,41 @@ impl App {
             });
             if changed { self.s.save(); }
         });
+        ui.add_space(12.);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width().min(820.));
+            ui.label(bold("Decompilation tools",18.).color(TEXT));
+            ui.label(RichText::new("Use Code → Recompile to test a single function after the first C build.").color(TEXT_DIM));
+            for (tool, task, link) in [
+                ("clang-format", "Format a C draft", "https://clang.llvm.org/docs/ClangFormat.html"),
+                ("llvm-objdump", "Compare rebuilt x86 with Ghidra assembly", "https://llvm.org/docs/CommandGuide/llvm-objdump.html"),
+                ("llvm-ar", "Create a static library • falls back to ar", "https://llvm.org/docs/CommandGuide/llvm-ar.html"),
+            ] {
+                let found = std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|p|p.join(tool).is_file()));
+                ui.horizontal_wrapped(|ui| {
+                    chip(ui, if found {"Found"} else {"Missing"}, if found {GREEN} else {AMBER});
+                    ui.hyperlink_to(tool,link);
+                    ui.label(RichText::new(task).color(TEXT_DIM));
+                });
+            }
+            ui.separator();
+            ui.label(bold("Community projects",15.).color(TEXT));
+            for (name,desc,url) in [
+                ("XboxXBERecomp","Original Xbox static recompilation for Windows","https://github.com/TGP482/XboxXBERecomp"),
+                ("007 FRWL","From Russia With Love PC port and symbol map","https://github.com/TGP482/007FRWL-XBERecomp"),
+                ("objdiff","Compare object files in decompilation projects","https://github.com/encounter/objdiff"),
+                ("reccmp","Compare 32-bit x86 builds from older MSVC compilers","https://github.com/isledecomp/reccmp"),
+            ] {
+                ui.horizontal_wrapped(|ui| { ui.hyperlink_to(name,url); ui.label(RichText::new(desc).color(TEXT_DIM)); });
+            }
+        });
+        });
     }
 
     fn log_panel(&mut self, ctx: &egui::Context) {
         if !self.show_log { return; }
         egui::TopBottomPanel::bottom("log").resizable(true).default_height(200.0)
-            .frame(Frame::new().fill(BG_CODE).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::same(12)))
+            .frame(Frame::new().fill(BG_CODE).stroke(Stroke::new(1.00_f32, BORDER)).inner_margin(Margin::same(12)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(bold("Log", 14.0).color(TEXT));
@@ -1246,6 +1369,7 @@ impl App {
             match std::env::var("XBOXSTUDIO_TAB").as_deref() {
                 Ok("cpp") => { self.tab = CodeTab::Cpp; self.code = None; }
                 Ok("rust") => { self.tab = CodeTab::Rust; self.code = None; }
+                Ok("edit" | "compare") => {self.tab=CodeTab::Edit; self.code=None;}
                 Ok("asm") => { self.tab = CodeTab::Asm; self.code = None; }
                 _ => {}
             }
@@ -1258,7 +1382,7 @@ impl App {
         // XBOXSTUDIO_SHOT_LIVE=<n>: take it while the game runs, once its picture has changed n times
         let live_ready = std::env::var("XBOXSTUDIO_SHOT_LIVE").ok().and_then(|v| v.parse::<u32>().ok())
             .is_some_and(|n| self.play_live.as_ref().is_some_and(|l| l.2 / 2 >= n));
-        if self.shot_frames == 39 && self.conv_rx.is_some() { self.shot_frames = 38; }
+        if self.shot_frames == 39 && (self.conv_rx.is_some() || self.drafts.values().any(|d|d.running())) { self.shot_frames = 38; }
         if self.shot_frames == 39 && !live_ready && (self.play_rx.is_some() || self.play_report.is_none() && std::env::var("XBOXSTUDIO_PLAY").is_ok()) {
             self.shot_frames = 38;
         }
@@ -1292,19 +1416,19 @@ fn theme(ctx: &egui::Context) {
     v.extreme_bg_color = BG_INPUT;
     v.faint_bg_color = BG_SIDEBAR;
     v.widgets.noninteractive.bg_fill = BG_CARD;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.00_f32, BORDER);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.00_f32, TEXT);
     v.widgets.inactive.bg_fill = BG_CARD_HI;
     v.widgets.inactive.weak_bg_fill = BG_CARD_HI;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.00_f32, BORDER);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.00_f32, TEXT);
     v.widgets.hovered.bg_fill = Color32::from_rgb(0x1B, 0x2E, 0x20);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x1B, 0x2E, 0x20);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, GREEN);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.00_f32, GREEN);
     v.widgets.active.bg_fill = Color32::from_rgb(0x14, 0x3A, 0x1A);
-    v.widgets.active.bg_stroke = Stroke::new(1.5, GREEN);
+    v.widgets.active.bg_stroke = Stroke::new(1.50_f32, GREEN);
     v.selection.bg_fill = Color32::from_rgb(0x1E, 0x5A, 0x26);
-    v.selection.stroke = Stroke::new(1.0, GREEN);
+    v.selection.stroke = Stroke::new(1.00_f32, GREEN);
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.noninteractive] {
         w.corner_radius = CornerRadius::same(10);
     }
@@ -1325,6 +1449,10 @@ fn theme(ctx: &egui::Context) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        // Fit compact desktops once, preserving subsequent manual zoom changes.
+        if ctx.cumulative_pass_nr() == 0 && ctx.screen_rect().height() < 630. && ctx.zoom_factor() == 1. {
+            ctx.set_zoom_factor(0.88);
+        }
         self.poll(ctx);
         self.poll_extra(ctx);
         self.game_window(ctx);
@@ -1353,9 +1481,6 @@ impl eframe::App for App {
         self.sidebar(ctx);
         self.log_panel(ctx);
         egui::CentralPanel::default().frame(Frame::new().fill(BG_ROOT).inner_margin(Margin::same(28))).show(ctx, |ui| {
-            let r = ui.max_rect();
-            glow(ui.painter(), r.right_top() + Vec2::new(-80.0, 40.0), 420.0, GREEN);
-            glow(ui.painter(), r.left_bottom() + Vec2::new(120.0, -20.0), 300.0, LIME);
             match self.page {
                 Page::Library => self.library(ui),
                 Page::Game => self.game_page(ui),
@@ -1470,7 +1595,7 @@ impl App {
         let (m, err) = (m.clone(), *err);
         egui::Area::new("toast".into()).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -28.0]).show(ctx, |ui| {
             Frame::new().fill(if err { Color32::from_rgb(0x3A, 0x14, 0x14) } else { Color32::from_rgb(0x12, 0x32, 0x18) })
-                .stroke(Stroke::new(1.5, if err { RED } else { GREEN })).corner_radius(CornerRadius::same(20))
+                .stroke(Stroke::new(1.50_f32, if err { RED } else { GREEN })).corner_radius(CornerRadius::same(9))
                 .inner_margin(Margin::symmetric(20, 12)).show(ui, |ui| { ui.label(bold(m, 15.0).color(TEXT)); });
         });
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -1515,12 +1640,15 @@ impl App {
         self.play_rx = Some(rx);
         self.play_for = Some(g.path.clone());
         self.play_report = None;
-        self.play_live = Some((crate::play::live_path(g.info.title_id), None, 0));
+        let live = crate::play::live_path(g.info.title_id);
+        let _ = std::fs::remove_file(&live);
+        self.play_live = Some((live, None, 0));
         self.play_cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.play_cancel.clone();
         *self.play_keys.lock().unwrap() = [0; 18];
         let keys = self.play_keys.clone();
-        self.log.push(format!("── Play {} ({} s) ──", g.info.title, secs));
+        let limit = if secs == 0 { "until stopped".into() } else { format!("{secs} s") };
+        self.log.push(format!("── Play {} ({limit}) ──", g.info.title));
         std::thread::spawn(move || {
             let r = crate::play::play(&g.path, &xbe, g.info.title_id, secs, project.as_deref(), volume, cancel, keys, |_| {});
             let _ = tx.send(r);
@@ -1566,8 +1694,9 @@ impl App {
                         ui.label(bold(format!("Running {} on the native runtime…", g.info.title), 17.0).color(TEXT));
                         if ui.small_button("Stop").clicked() { self.play_cancel.store(true, Ordering::Relaxed); }
                     });
-                    ui.label(RichText::new(format!("It stops by itself after {} s and reports how far it got. (Drawing is new: menus \
-                        and title screens show; some effects and 3D scenes may look wrong.)", self.play_secs)).color(TEXT_DIM));
+                    let end = if self.play_secs == 0 { "Close the game window or click Stop to finish.".into() } else { format!("Timed test · {} seconds", self.play_secs) };
+                    ui.label(RichText::new(end).color(TEXT_DIM));
+                    ui.label(RichText::new("In the game window    Enter = Start    Space = A    X = B    Arrows = D-pad    WASD = left stick").color(TEXT_DIM));
                     if let Some((_, Some(t), _)) = &self.play_live {
                         ui.add_space(8.0);
                         let w = ui.available_width().min(960.0);
@@ -1877,7 +2006,7 @@ impl App {
         let rows = (len + 15) / 16;
         let row_h = 18.0;
         let sec_of = |off: usize| secs.iter().find(|s| off >= s.raw as usize && off < (s.raw + s.rsize) as usize);
-        Frame::new().fill(BG_CODE).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(14)).show(ui, |ui| {
+        Frame::new().fill(BG_CODE).stroke(Stroke::new(1.00_f32, BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(14)).show(ui, |ui| {
             let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
             if let Some(r) = self.hex_scroll.take() { sa = sa.vertical_scroll_offset(r as f32 * (row_h + ui.spacing().item_spacing.y)); }
             sa.show_rows(ui, row_h, rows, |ui, range| {
@@ -1921,7 +2050,7 @@ impl App {
                 let on = i == active;
                 let done = active != 99 && i < active;
                 Frame::new().fill(if on { Color32::from_rgb(0x12, 0x2E, 0x17) } else { BG_CARD })
-                    .stroke(Stroke::new(if on { 2.0 } else { 1.0 }, if on { GREEN } else { BORDER }))
+                    .stroke(Stroke::new(if on { 2.0_f32 } else { 1.0_f32 }, if on { GREEN } else { BORDER }))
                     .corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(14)).show(ui, |ui| {
                         ui.set_width(250.0);
                         ui.set_min_height(110.0);
@@ -1953,7 +2082,7 @@ impl App {
             });
         });
         ui.add_space(8.0);
-        Frame::new().fill(BG_CODE).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(12)).show(ui, |ui| {
+        Frame::new().fill(BG_CODE).stroke(Stroke::new(1.00_f32, BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show_rows(ui, 16.0, self.log.len(), |ui, range| {
                 for l in &self.log[range] {
                     let col = if l.contains("ERROR") || l.contains("Exception") || l.contains("failed") { RED } else if l.contains("XBOX_STUDIO") || l.starts_with("──") { GREEN } else { TEXT_DIM };

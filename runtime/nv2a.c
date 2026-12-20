@@ -530,7 +530,7 @@ typedef struct {
     Tex tex[4];
     u32 alpha_test, alpha_func, alpha_ref, blend_on, blend_src, blend_dst, blend_col, blend_eq, color_mask;
     u32 depth_test, depth_func, depth_write;
-    u32 comb, cc_in[8], ca_in[8], cc_out[8], ca_out[8], cf0[8], cf1[8], comb_ctl, fin0, fin1, fin_c[2], fog_col, shader_prog;
+    u32 simple, comb, cc_in[8], ca_in[8], cc_out[8], ca_out[8], cf0[8], cf1[8], comb_ctl, fin0, fin1, fin_c[2], fog_col, shader_prog;
     const u32 *smx, *smy;          /* swizzled target: Morton tables */
 } PixState;
 static inline int compare(u32 func, float a, float b) {
@@ -665,7 +665,8 @@ static void raster_one(const PixState *ps, const Vtx *a, const Vtx *b, const Vtx
     float e2 = 1 - e0 - e1, dx2 = -dx0 - dx1, dy2 = -dy0 - dy1;
     /* attributes, divided by w for perspective (q = 1/w), interpolated linearly, then multiplied back */
     const Vtx *v[3] = {a, b, c};
-    int comb = ps->comb, t0 = ps->tex[0].on, na = comb ? 24 : t0 ? 10 : 4;
+    int comb = ps->comb && !ps->simple, t0 = ps->tex[0].on && ps->simple != 1;
+    int na = comb ? 24 : ps->simple >= 2 ? 12 : t0 ? 10 : 4;
     float at[3][NA];
     for (int i = 0; i < 3; i++) {
         float w = v[i]->pos[3], q = (w > 1e-6f && isfinite(w)) ? 1.0f / w : 1.0f;
@@ -710,6 +711,7 @@ static void raster_one(const PixState *ps, const Vtx *a, const Vtx *b, const Vtx
             if (ps->depth_test || ps->depth_write) {          /* depth: screen-space z, linear */
                 float z = zg0 + zgx * px + zgy * py;
                 float zmax = tg->zfmt == 2 ? 16777215.0f : 65535.0f;
+                if (xbe.title_id == 0x45410079 && !(z >= 0 && z <= zmax)) continue;
                 zv = z <= 0 ? 0 : z >= zmax ? (u32)zmax : (u32)z;
                 if (ps->depth_test) {
                     u32 old = tg->zfmt == 2 ? ((u32 *)zrow)[x] >> 8 : ((u16 *)zrow)[x];
@@ -742,8 +744,14 @@ static void raster_one(const PixState *ps, const Vtx *a, const Vtx *b, const Vtx
             for (int k = 0; k < 4; k++) s[k] = clampf((g0[k] + gx[k] * px + gy[k] * py) * iq);
             if (t0) {
                 float tc[4];
-                sample(&ps->tex[0], (g0[8] + gx[8] * px + gy[8] * py) * iq, (g0[9] + gx[9] * px + gy[9] * py) * iq, tc);
-                for (int k = 0; k < 4; k++) s[k] *= tc[k];
+                if (ps->simple) {
+                    float w = (g0[11] + gx[11] * px + gy[11] * py) * iq;
+                    float scale = w != 0 ? 1.0f / w : 1.0f;
+                    sample(&ps->tex[0], (g0[8] + gx[8] * px + gy[8] * py) * iq * scale,
+                           (g0[9] + gx[9] * px + gy[9] * py) * iq * scale, tc);
+                } else sample(&ps->tex[0], (g0[8] + gx[8] * px + gy[8] * py) * iq, (g0[9] + gx[9] * px + gy[9] * py) * iq, tc);
+                if (ps->simple == 3) memcpy(s, tc, 3 * sizeof(float));
+                else for (int k = 0; k < 4; k++) s[k] *= tc[k];
             }
             }
             if (ps->alpha_test && !compare(ps->alpha_func, s[3] * 255.0f, (float)(ps->alpha_ref & 255))) continue;
@@ -854,6 +862,7 @@ static int queued_target_overlaps(u32 base, u32 size) {
     }
     return 0;
 }
+static u32 cull_on, cull_face = 0x405, front_face = 0x901;
 static u32 rej_target, rej_nan, rej_area, rej_off, rej_near;
 static void enqueue(const Vtx *a, const Vtx *b, const Vtx *c) {
     if (!tgt.base || (tgt.swizzled && (tgt.sw > 4096 || tgt.sh > 4096))) { rej_target++; return; }
@@ -861,6 +870,10 @@ static void enqueue(const Vtx *a, const Vtx *b, const Vtx *c) {
     if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && isfinite(x2) && isfinite(y2))) { rej_nan++; return; }
     float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
     if (fabsf(area) < 1e-6f) { rej_area++; return; }
+    if (xbe.title_id == 0x45410079 && cull_on) {
+        int front = (area < 0) == (front_face == 0x901);
+        if (cull_face == 0x408 || cull_face == (front ? 0x404 : 0x405)) return;
+    }
     {   /* XR_SKIP_DRAW=shader:blendsrc:blenddst (hex, * for any): leave such draws out, to find which one
          * does something to the picture */
         static int on = -1; static u32 sp, bs, bd, any;
@@ -892,6 +905,19 @@ static void enqueue(const Vtx *a, const Vtx *b, const Vtx *c) {
         ps->blend_on = blend_on; ps->blend_src = blend_src; ps->blend_dst = blend_dst; ps->blend_col = blend_col;
         ps->blend_eq = blend_eq; ps->color_mask = color_mask;
         ps->comb = comb_seen && (comb_ctl & 0xFF);
+        /* Bond uses these one-stage programs for its video, menus and full-screen resolve.
+         * Avoid interpreting every combiner register for every sample. */
+        ps->simple = 0;
+        if (xbe.title_id == 0x45410079 && ps->comb && comb_ctl == 1 &&
+            fin0 == 0x0C && fin1 == 0x1C80 && cc_out[0] == 0xC00 && ca_out[0] == 0xC00 &&
+            !getenv("XR_SHOW_REG")) {
+            if (!shader_prog && cc_in[0] == 0x04200000 && ca_in[0] == 0x14200000)
+                ps->simple = 1; /* diffuse */
+            if (shader_prog == 1 && tex[0].on) {
+                if (cc_in[0] == 0x04080000 && ca_in[0] == 0x14180000) ps->simple = 2;
+                if (cc_in[0] == 0x08200000 && ca_in[0] == 0x14200000) ps->simple = 3;
+            }
+        }
         if (getenv("XR_TRACE_COMB")) { static u32 seen[512]; static int ns; u32 key = comb_ctl * 31 + shader_prog * 7 + fin0 * 13 + fin1 * 17 + cc_in[0] * 3 + cc_out[0] * 5 + ca_in[0] * 11 + (tex[0].on ? tex[0].fmt : 0xFF) * 19 + tgt.base * 41 + tgt.w * 43 + blend_on * 23 + blend_src * 29 + blend_dst * 37; int k;
             for (k = 0; k < ns && seen[k] != key; k++) ;
             if (k == ns && ns < 512) { seen[ns++] = key;
@@ -938,6 +964,11 @@ static void lerp_vtx(const Vtx *a, const Vtx *b, float t, Vtx *o) {
 static void raster(const Vtx *a, const Vtx *b, const Vtx *c) {
     const float NEAR = 1e-4f;
     int in = (a->pos[3] > NEAR) + (b->pos[3] > NEAR) + (c->pos[3] > NEAR);
+    /* The linear HUD strip in 007 uses all-zero positions as separators. */
+    if (xbe.title_id == 0x45410079 && in == 0 && shader_prog == 1 && tex[0].fmt == 0x1E && !depth_test) {
+        const Vtx *vs[3] = {a,b,c};
+        for (int k = 0; k < 3; k++) if (!vs[k]->pos[0] && !vs[k]->pos[1] && !vs[k]->pos[2] && !vs[k]->pos[3]) return;
+    }
     if (in == 3 || (a->pos[3] == 0 && b->pos[3] == 0 && c->pos[3] == 0)) { enqueue(a, b, c); return; }
     if (in == 0) { rej_near++; return; }
     /* homogeneous copies (position × w), clipped, then divided again */
@@ -1016,6 +1047,9 @@ void nv2a_method(u32 m, u32 v) {
     if (m >= 0x1E40 && m < 0x1E60) { cc_out[(m - 0x1E40) / 4] = v; return; }
     if (m >= 0x1B00 && m < 0x1C00) { u32 r = ((m - 0x1B00) & 0x3F) / 4; if (r < 9) tex_reg[(m - 0x1B00) / 0x40][r] = v; return; }
     switch (m) {
+    case 0x0308: cull_on = v; break;
+    case 0x039C: cull_face = v; break;
+    case 0x03A0: front_face = v; break;
     case 0x0300: alpha_test = v; break;
     case 0x030C: depth_test = v; break;
     case 0x0288: fin0 = v; break;                             /* final combiner: A B C D */

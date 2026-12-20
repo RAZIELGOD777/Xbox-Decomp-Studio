@@ -17,6 +17,7 @@ pub struct Settings {
     pub play_volume: u32,
     /// Play: end intro films by themselves (games with a patch for it, e.g. Black)
     pub skip_intros: bool,
+    pub bond_short_intro: bool,
 }
 
 impl Default for Settings {
@@ -32,6 +33,7 @@ impl Default for Settings {
             java_max_memory: "4G".into(),
             play_volume: 80,
             skip_intros: false,
+            bond_short_intro: true,
         }
     }
 }

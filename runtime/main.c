@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -42,6 +43,7 @@ static volatile u32 port_writes, port_reads;
 static volatile u32 last_regs[9];   /* the last sample of the game code, for the log */
 static const char *report_path;
 static double seconds_limit = 20;
+static int studio_session;
 static struct timespec t0;
 
 /* ------------------------------------------------------------------ reporting */
@@ -694,7 +696,14 @@ static void *watchdog(void *arg) {
             if (live_on[i]) { pthread_kill(live[i], SIGUSR1); turn = i + 1; break; }
         }
         pthread_mutex_unlock(&live_lock);
-        if (now_s() >= seconds_limit) {
+        // Studio keeps the write end open until Stop or app exit, including across reboots.
+        static unsigned checks;
+        if (studio_session && ++checks % 40 == 0) {
+            struct pollfd stop = { STDIN_FILENO, POLLIN, 0 };
+            if (poll(&stop, 1, 0) > 0 && (stop.revents & (POLLHUP | POLLERR | POLLNVAL)))
+                finish("exited", "session ended");
+        }
+        if (seconds_limit > 0 && now_s() >= seconds_limit) {
             char d[64];
             snprintf(d, sizeof d, "still running after %.0f s", seconds_limit);
             finish("running", d);
@@ -1028,6 +1037,7 @@ int main(int argc, char **argv) {
     }
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--xbe") && i + 1 < argc) xbe_path = argv[++i];
+        else if (!strcmp(argv[i], "--studio-session")) studio_session = 1;
         else if (!strcmp(argv[i], "--game") && i + 1 < argc) game_path = argv[++i];
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds_limit = atof(argv[++i]);
         else if (!strcmp(argv[i], "--report") && i + 1 < argc) report_path = argv[++i];

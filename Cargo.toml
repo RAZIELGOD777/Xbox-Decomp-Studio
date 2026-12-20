@@ -1,6 +1,6 @@
 [package]
 name = "xbox-studio"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "GPL-2.0-only"
 description = "Original Xbox decompilation studio: read XBE / XISO games, decompile them to C with Ghidra, compile-check the code"

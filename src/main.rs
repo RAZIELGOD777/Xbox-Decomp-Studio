@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod plat;
+mod workbench;
 mod builder;
 mod config;
 mod ghidra;
@@ -26,6 +27,19 @@ fn arg_after(args: &[String], flag: &str) -> Option<(usize, PathBuf)> {
 fn main() -> eframe::Result<()> {
     plat::attach_console();
     let args: Vec<String> = std::env::args().collect();
+    // --compare <project> <function name or hex address>
+    if let Some((i, dir)) = arg_after(&args, "--compare") {
+        let p = project::Project::load(&dir);
+        let key = args.get(i + 2).map(String::as_str).unwrap_or("");
+        let addr = u32::from_str_radix(key.trim_start_matches("0x"),16).ok();
+        let f = p.functions.iter().find(|f| f.name == key || (addr.is_some() &&
+            u32::from_str_radix(f.address.trim_start_matches("0x"),16).ok() == addr));
+        match f.ok_or_else(|| "Select a function name or hexadecimal address".to_owned())
+               .and_then(|f|workbench::check(&p,f)) {
+            Ok(s) => {print!("{s}"); return Ok(());}
+            Err(e) => {eprintln!("{e}");std::process::exit(1);}
+        }
+    }
     // --info <game>: what the studio reads from a game (folder, .iso or .xbe)
     if let Some((_, g)) = arg_after(&args, "--info") {
         match project::Game::load(&g) {

@@ -25,6 +25,7 @@ struct DFile {
     DIR *dh;
     u32 dsector, dsize;  /* iso directory */
     int dpos;
+    u8 *intro;
 };
 
 static int iso_fd = -1;
@@ -255,11 +256,58 @@ static void dash_stubs(void) {
     dash_stub("XODash/xonlinedash.xbe");
 }
 
+/* 007 treats missing VP6s as disc errors. Expose a short, complete EA stream
+ * using the original first frames. Unknown layouts fall back to the disc. */
+static void bond_intro(DFile *f, const char *path) {
+    if (xbe.title_id != 0x45410079 || f->dir || !getenv("XR_SKIP_INTROS") ||
+        !atoi(getenv("XR_SKIP_INTROS")) ||
+        (strcasecmp(path, "movies\\mgm.vp6") && strcasecmp(path, "movies\\eag_en.vp6") &&
+         strcasecmp(path, "movies\\intro_en.vp6"))) return;
+    u8 *b = malloc(65536);
+    if (!b) return;
+    i64 got = dfile_read(f, b, 65536, 0);
+    if (got < 100 || memcmp(b, "SCHl", 4) || memcmp(b+29, "\x85\x03", 2)) goto fallback;
+    u32 video, samples = 0, frames = 8;
+    memcpy(&video, b+4, 4);
+    if ((video != 40 && video != 44) || memcmp(b+video, "MVhd\x20\0\0\0vp60", 12) ||
+        memcmp(b+video+32, "SCCl\x0c\0\0\0", 8)) goto fallback;
+    u32 pos = video + 44;
+    for (u32 i = 0; i < frames * 2; i++) {
+        u32 len;
+        if (pos + 12 > got || memcmp(b+pos, i%2 ? "SCDl" : i ? "MV0F" : "MV0K", 4)) goto fallback;
+        memcpy(&len, b+pos+4, 4);
+        if (len < 12 || len > got-pos) goto fallback;
+        if (i%2) samples += __builtin_bswap32(*(u32 *)(b+pos+8));
+        pos += len;
+    }
+    if (pos + 8 > got || samples > 65535) goto fallback;
+    memcpy(b+pos, "SCEl\x08\0\0\0", 8);
+    memcpy(b+video+16, &frames, 4);
+    b[video+40] = b[video+41] = b[video+42] = 0;
+    b[video+43] = frames;
+    b[31] = 0; b[32] = samples >> 8; b[33] = samples;
+    f->intro = b;
+    f->size = pos + 8;
+    rt_log("intro shortened: %s", path);
+    return;
+fallback:
+    free(b);
+}
+
 DFile *dfile_open(const char *xpath, u32 disp, int want_dir, u32 *status, int *created) {
     char drive = 0, rest[512];
     *created = 0;
     dash_stubs();
     if (!translate(xpath, &drive, rest, sizeof rest)) { *status = ST_PATH_NOT_FOUND; note_file(xpath, 0); return NULL; }
+    if (drive == 'D' && getenv("XR_SKIP_INTROS") && atoi(getenv("XR_SKIP_INTROS")) &&
+        ((xbe.title_id == 0x544D000B && (!strcasecmp(rest, "data\\xb\\video\\tdk[ntsc].xmv") ||
+          !strcasecmp(rest, "data\\xb\\video\\monkeys[ntsc].xmv") || !strcasecmp(rest, "data\\xb\\video\\intro[ntsc].xmv"))) ||
+         (xbe.title_id == 0x54540012 && (!strncasecmp(rest, "destineer-", 10) || !strcasecmp(rest, "OpeningMovie.xmv"))) ||
+         (xbe.title_id == 0x54540088 && (!strcasecmp(rest, "data\\fmv\\NTSC\\GSFadeLogo.xmv") || !strcasecmp(rest, "data\\fmv\\NTSC\\Dest.xmv"))))) {
+        rt_log("intro skip: %s", rest);
+        *status = ST_NAME_NOT_FOUND;
+        return NULL;
+    }
     DFile *f = calloc(1, sizeof *f);
     f->fd = -1;
     if (drive == 'D' && iso_fd >= 0) {
@@ -282,6 +330,7 @@ DFile *dfile_open(const char *xpath, u32 disp, int want_dir, u32 *status, int *c
         f->dir = dir;
         f->dsector = sec;
         f->dsize = size;
+        bond_intro(f, rest);
         note_file(xpath, 1);
         *status = ST_OK;
         return f;
@@ -315,6 +364,7 @@ DFile *dfile_open(const char *xpath, u32 disp, int want_dir, u32 *status, int *c
         if (f->fd < 0) { note_file(xpath, 0); free(f); *status = ST_ACCESS_DENIED; return NULL; }
         if (!exists) *created = 1;
     }
+    if (drive == 'D') bond_intro(f, rest);
     snprintf(f->host, sizeof f->host, "%s", host);
     note_file(xpath, 1);
     *status = ST_OK;
@@ -325,9 +375,11 @@ static void settle(DFile *f) { if (f->trunc) { f->trunc = 0; if (f->fd >= 0 && f
 i64 dfile_read(DFile *f, void *buf, u32 len, i64 off) {
     if (f->dir) return -1;
     settle(f);
-    if (f->iso) {
+    if (f->iso || f->intro) {
+        if (off < 0) return -1;
         if (off >= f->size) return 0;
         if (off + len > f->size) len = (u32)(f->size - off);
+        if (f->intro) { memcpy(buf, f->intro + off, len); return len; }
         return pread(iso_fd, buf, len, f->start + off);
     }
     return pread(f->fd, buf, len, off);
@@ -341,7 +393,7 @@ i64 dfile_write(DFile *f, const void *buf, u32 len, i64 off) {
 }
 
 i64 dfile_size(DFile *f) {
-    if (f->iso) return f->size;
+    if (f->iso || f->intro) return f->size;
     if (f->dir) return 0;
     if (f->raw) return 8ll << 30;
     if (f->trunc) return 0;
@@ -354,6 +406,7 @@ int dfile_set_size(DFile *f, i64 size) { if (f->iso || f->fd < 0) return -1; f->
 
 void dfile_close(DFile *f) {
     if (!f) return;
+    free(f->intro);
     settle(f);
     if (f->fd >= 0) close(f->fd);
     if (f->dh) closedir(f->dh);

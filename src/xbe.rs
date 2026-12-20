@@ -262,6 +262,9 @@ impl Xbe {
         if hdr_end > first {
             return Err(format!("no room for the PE headers before the first section (0x{:X} > 0x{:X})", hdr_end, first));
         }
+        // Clear the overlapping XBE header before writing the PE. Otherwise the XBE
+        // image size and base masquerade as a load config and TLS directory in Ghidra.
+        img[..hdr_end as usize].fill(0);
         img[0] = b'M'; img[1] = b'Z';
         w32(&mut img, 0x3C, 0x40);
         img[0x40..0x44].copy_from_slice(b"PE\0\0");

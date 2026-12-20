@@ -300,8 +300,9 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
     for _ in 0..50 { if inputf.exists() { break; } std::thread::sleep(Duration::from_millis(2)); }
     let _ = std::fs::remove_file(&report);
     let _ = std::fs::remove_file(&framef);
-    log(format!("Playing on the native runtime for {seconds} s…"));
+    log(if seconds == 0 { "Playing until stopped…".into() } else { format!("Playing on the native runtime for {seconds} s…") });
     let mut child = crate::plat::cmd(&bin)
+        .arg("--studio-session").stdin(Stdio::piped())
         .arg("--xbe").arg(&xbe_path)
         .arg("--game").arg(game)
         .arg("--seconds").arg(seconds.to_string())
@@ -313,20 +314,30 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
         .arg("--input").arg(&inputf)
         .env("XR_VOLUME", format!("{:.2}", volume.min(100) as f32 / 100.0))
         .env("XR_AUDIO", if volume == 0 { "0" } else { "1" })
-        .env("XR_SKIP_INTROS", std::env::var("XR_SKIP_INTROS").unwrap_or_else(|_|
-            if crate::config::Settings::load().skip_intros { "1".into() } else { "0".into() }))
+        .env("XR_SKIP_INTROS", std::env::var("XR_SKIP_INTROS").unwrap_or_else(|_| {
+            let settings = crate::config::Settings::load();
+            let skip = if title_id == 0x45410079 { settings.bond_short_intro } else { settings.skip_intros };
+            if skip { "1".into() } else { "0".into() }
+        }))
         .stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().map_err(|e| format!("could not start the runtime: {e}"))?;
-    // the runtime stops itself at the time limit; this is the backstop, and Cancel
-    let deadline = std::time::Instant::now() + Duration::from_secs(seconds as u64 + 20);
+        .spawn().map_err(|e| {
+            feeding.store(true, Ordering::Relaxed);
+            format!("could not start the runtime: {e}")
+        })?;
+    // Closing stdin asks the watchdog to finish the report. Allow a short grace period.
+    let mut deadline = (seconds != 0).then(|| std::time::Instant::now() + Duration::from_secs(seconds as u64 + 20));
     loop {
         if let Ok(Some(_)) = child.try_wait() { break; }
-        if cancel.load(Ordering::Relaxed) || std::time::Instant::now() > deadline {
+        if cancel.load(Ordering::Relaxed) && child.stdin.is_some() {
+            drop(child.stdin.take());
+            deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
             let _ = child.kill();
             let _ = child.wait();
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
     feeding.store(true, Ordering::Relaxed);
     let _ = feeder.join();

@@ -35,6 +35,8 @@ pub struct BuildReport {
     pub compiler: String,
     pub total: usize,
     pub ok: usize,
+    #[serde(default)]
+    pub reused: usize,
     pub failed: Vec<BuildFailure>,
     pub not_decompiled: usize,
     pub with_types: bool,
@@ -99,7 +101,8 @@ const CPP_WORDS: &[&str] = &["this", "new", "delete", "class", "template", "type
     "co_return", "co_yield", "decltype", "noexcept", "static_assert", "thread_local", "alignas", "alignof", "typeid"];
 
 fn cpp_safe(text: &str) -> String {
-    let re = Regex::new(&format!(r"\b({})\b", CPP_WORDS.join("|"))).unwrap();
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(&format!(r"\b({})\b", CPP_WORDS.join("|"))).unwrap());
+    let re = &*RE;
     re.replace_all(text, "${1}_").into_owned()
 }
 
@@ -233,6 +236,15 @@ fn declare(gtype: &str, name: &str) -> Option<String> {
 /// The program's own types from Ghidra's types.h, without its basic typedefs (ghidra.h has them).
 fn own_types(types_h: &str) -> String {
     let basic = Regex::new(r"^typedef\s+(unsigned|signed)?\s*(char|short|int|long|long long|float|double)\b[^;{]*\s+\w+;\s*$").unwrap();
+    // Ghidra can emit a record more than once through different typedefs.
+    // Only coalesce byte-identical definitions. Keep conflicting ones visible.
+    let records = Regex::new(r"(?ms)^struct \w+ \{[^{}]*?^\};").unwrap();
+    let mut seen = HashSet::new();
+    let unique = records.replace_all(types_h, |m: &regex::Captures| {
+        if seen.insert(m[0].to_owned()) { m[0].to_owned() } else { String::new() }
+    });
+    let empty = Regex::new(r"typedef enum (\w+) \{\s*\} (\w+);").unwrap();
+    let types_h = empty.replace_all(&unique, "typedef enum $1 { xbox_placeholder_$1 = 0 } $2;");
     types_h.lines().filter(|l| !basic.is_match(l.trim())).collect::<Vec<_>>().join("\n") + "\n"
 }
 
@@ -317,10 +329,13 @@ fn compiles_once(cc: &str, dir: &Path, header: &str, lang: Lang) -> Result<(), S
 /// Ghidra writes 16-byte values (vector registers) as `undefined1 [16]`: in a signature that is not C.
 fn fix_signature(sig: &str) -> String {
     // Ghidra says void where callers still read EAX: on x86 every function leaves something there
-    let void_ret = Regex::new(r"^(\s*)void\s+([^*\s])").unwrap();
+    static VOID_RET: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"^(\s*)void\s+([^*\s])").unwrap());
+    let void_ret = &*VOID_RET;
     let sig = &*void_ret.replace(sig, "${1}undefined4 $2").into_owned();
-    let ret = Regex::new(r"undefined1\s+\[16\]").unwrap();
-    let param = Regex::new(r"undefined1\s+(\w+)\s*\[16\]").unwrap();
+    static RET: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"undefined1\s+\[16\]").unwrap());
+    let ret = &*RET;
+    static PARAM: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"undefined1\s+(\w+)\s*\[16\]").unwrap());
+    let param = &*PARAM;
     let s = param.replace_all(sig, "undefined16 $1");
     ret.replace_all(&s, "undefined16 ").into_owned()
 }
@@ -328,8 +343,10 @@ fn fix_signature(sig: &str) -> String {
 /// The function's C with declarations for the registers it reads but never declares (in_x8, unaff_x19 …),
 /// and the export's comment line dropped.
 fn fix_function(text: &str, declared_elsewhere: &HashSet<String>) -> String {
-    let reg = Regex::new(r"\b((?:in|unaff|extraout)_[A-Za-z0-9_]+|register0x[0-9a-f]+)\b").unwrap();
-    let decl = Regex::new(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*;").unwrap();
+    static REG: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\b((?:in|unaff|extraout)_[A-Za-z0-9_]+|register0x[0-9a-f]+)\b").unwrap());
+    let reg = &*REG;
+    static DECL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*;").unwrap());
+    let decl = &*DECL;
     let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with("/* Function:")).collect();
     let Some(open) = lines.iter().position(|l| l.trim() == "{") else { return lines.join("\n") };
     let mut declared: HashSet<String> = HashSet::new();
@@ -368,7 +385,8 @@ fn fix_function(text: &str, declared_elsewhere: &HashSet<String>) -> String {
         out.push(format!("  {} {} = {};", t, n, init));
     }
     // Ghidra's piece syntax, var._4_4_ (4 bytes at offset 4): a sized access through the variable's address
-    let piece = Regex::new(r"([A-Za-z_]\w*(?:\[[^\]]*\])?)\._(\d+)_(\d+)_").unwrap();
+    static PIECE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"([A-Za-z_]\w*(?:\[[^\]]*\])?)\._(\d+)_(\d+)_").unwrap());
+    let piece = &*PIECE;
     for l in &lines[open + 1..] {
         let l = piece.replace_all(l, |c: &regex::Captures| {
             let size: u32 = c[3].parse().unwrap_or(8);
@@ -384,8 +402,10 @@ fn fix_function(text: &str, declared_elsewhere: &HashSet<String>) -> String {
 /// how many a function takes. Unprototyped declarations allow that in C17, except for parameters of
 /// types that C promotes (char, short, float), which need the full list.
 fn loose_prototype(sig: &str) -> String {
-    let promoted = Regex::new(r"\b(char|short|ushort|uchar|byte|sbyte|bool|float|word|undefined1|undefined2|undefined|wchar16)\b(?:\s*[^\*\s,)])").unwrap();
-    let re = Regex::new(r"^(.*?\b[A-Za-z_]\w*)\s*\((.*)\)\s*$").unwrap();
+    static PROMOTED: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\b(char|short|ushort|uchar|byte|sbyte|bool|float|word|undefined1|undefined2|undefined|wchar16)\b(?:\s*[^\*\s,)])").unwrap());
+    let promoted = &*PROMOTED;
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"^(.*?\b[A-Za-z_]\w*)\s*\((.*)\)\s*$").unwrap());
+    let re = &*RE;
     match re.captures(sig.trim()) {
         Some(c) if !promoted.is_match(&format!("{} ", &c[2])) && !c[2].contains("...") => format!("{}()", &c[1]),
         _ => sig.trim().to_string(),
@@ -434,7 +454,8 @@ fn source_for(lang: Lang, name: &str, t: &str, declared: &HashSet<String>) -> St
         code = code.replace("return;", "return 0;");
         if let Some(k) = code.rfind('}') { code.insert_str(k, "  return 0;\n"); }
     }
-    let ident = Regex::new(r"^[A-Za-z_]\w*$").unwrap();
+    static IDENT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap());
+    let ident = &*IDENT;
     if lang == Lang::Cpp && ident.is_match(name) {
         // game.h declares every function as taking any arguments (C++ has no loose prototypes);
         // here that declaration is renamed away so the real one, with C linkage, can be defined
@@ -505,7 +526,7 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
     let work = if only.is_some() { build.join("one") } else { build.clone() };
     let obj = work.join("obj");
     let errs = work.join("errors");
-    let _ = fs::remove_dir_all(&obj);
+
     let _ = fs::remove_dir_all(&errs);
     for d in [&inc, &obj, &errs] {
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
@@ -534,12 +555,16 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
         }
     }
 
+    if !with_types {
+        fs::write(inc.join("opaque.h"), "#pragma once\n").map_err(|e| e.to_string())?;
+    }
     let units: Vec<&Func> = funcs.iter().filter(|f| f.decompiled && !f.c_file.is_empty()).collect();
     if let Some(n) = only {
         if !units.iter().any(|f| f.name == n) { return Err(format!("{} was not decompiled, so there is no C to convert", n)); }
     }
     let not_decompiled = funcs.len() - units.len();
-    let ident = Regex::new(r"^[A-Za-z_]\w*$").unwrap();
+    static IDENT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap());
+    let ident = &*IDENT;
     let fnames: HashSet<String> = funcs.iter().map(|f| f.name.clone()).filter(|n| ident.is_match(n)).collect();
 
     // game.h: globals, then prototypes for every function and for anything else called
@@ -549,11 +574,15 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
             gl.entry(g.name.clone()).or_insert(g.gtype.clone());
         }
     }
+    log(format!("Reading {} decompiled files…", units.len()));
     let texts: Vec<(usize, String)> = units
         .iter()
         .enumerate()
-        .filter_map(|(i, f)| fs::read_to_string(export.join("decompiled").join(&f.c_file)).ok().map(|t| (i, t)))
-        .collect();
+        .map(|(i, f)| {
+            let path = export.join("decompiled").join(&f.c_file);
+            fs::read_to_string(&path).map(|t| (i, t))
+                .map_err(|e| format!("Cannot read {} ({e}). Restore the file or decompile again.", path.display()))
+        }).collect::<Result<_, _>>()?;
     let named = Regex::new(r"\b((?:_?(?:PTR|DAT|LAB|s|u|BYTE|WORD|DWORD|QWORD|FLOAT|DOUBLE|switchD|switchdataD)_\w*?[0-9a-f]{8,})|[A-Za-z]\w*_exref)\b").unwrap();
     let call = Regex::new(r"\b([A-Za-z_]\w*)\s*\(").unwrap();
     // keywords and built-in type names: `(unsigned long)(x)` is a cast, not a call to `long`
@@ -589,17 +618,20 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
     }
     // a guessed global the code dereferences (*DAT_…, DAT_…[i], DAT_…->) is a pointer
     if !guessed.is_empty() {
-        let all: String = texts.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
-        for n in &guessed {
-            if gl.get(n).map(|t| t == "undefined8").unwrap_or(false) {
-                let e = regex::escape(n);
-                let deref = Regex::new(&format!(r"(?:[=(,!&|^~+\-*/<>?:;{{]|return)\s*\*\s*(?:\([^)]*\)\s*)?{e}\b|\b{e}\s*(?:\[|->)")).unwrap();
-                if deref.is_match(&all) {
-                    gl.insert(n.clone(), "undefined8 *".into());
+        // Scan each source once instead of scanning the entire game for each symbol.
+        let deref = Regex::new(r"(?:[=(,!&|^~+\-*/<>?:;{]|return)\s*\*\s*(?:\([^)]*\)\s*)?(\w+)\b|\b(\w+)\s*(?:\[|->)").unwrap();
+        for (_, text) in &texts {
+            for m in deref.captures_iter(text) {
+                let name = m.get(1).or_else(|| m.get(2)).unwrap().as_str();
+                if guessed.contains(name) {
+                    if let Some(ty) = gl.get_mut(name) {
+                        if ty == "undefined8" { *ty = "undefined8 *".into(); }
+                    }
                 }
             }
         }
     }
+    log("Preparing shared function declarations…".into());
     let mut h = vec![
         "/* The game's globals and functions, as Ghidra saw them (Xbox Studio Build). */".to_string(),
         "#pragma once".into(),
@@ -699,6 +731,27 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
         let (_, c_file, code) = jobs.into_iter().next().ok_or("the function's C file could not be read")?;
         return compile_one(lang, &cc, &inc, &work, &c_file, code).map(Built::One);
     }
+    // Cache only verified, successful objects. A changed declaration invalidates every unit.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut common = DefaultHasher::new();
+    inc.hash(&mut common);
+    cc.hash(&mut common);
+    crate::plat::cmd(&cc).arg("--version").output().map_err(|e| e.to_string())?.stdout.hash(&mut common);
+    lang.lenient(&cc).hash(&mut common);
+    "-O0 -c v1".hash(&mut common);
+    for file in ["game.h", "ghidra.h", "opaque.h", "types.h"] {
+        if file == "types.h" && !with_types { continue; }
+        fs::read(inc.join(file)).map_err(|e| e.to_string())?.hash(&mut common);
+    }
+    // Use a separate include directory so a precompiled header cannot affect probes or single builds.
+    let pch = build.join("pch");
+    let use_pch = lang == Lang::C && cc == "gcc" && jobs.len() >= 100 &&
+        fs::create_dir_all(&pch).is_ok() &&
+        crate::plat::cmd(&cc).args(lang.lenient(&cc)).args(["-O0", "-x", "c-header", "-I"])
+            .arg(&inc).arg(inc.join("game.h")).arg("-o").arg(pch.join("game.h.gch"))
+            .output().is_ok_and(|out| out.status.success());
+    if use_pch { log("Prepared shared C declarations for parallel compilation".into()); }
+    let reused = Arc::new(AtomicUsize::new(0));
     let total = jobs.len();
     let next = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicUsize::new(0));
@@ -709,6 +762,7 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
     for _ in 0..threads {
         let (jobs, next, done, failed, cancel, tx) = (jobs.clone(), next.clone(), done.clone(), failed.clone(), cancel.clone(), tx.clone());
         let (cc, src, obj, inc, errs) = (cc.clone(), src.clone(), obj.clone(), inc.clone(), errs.clone());
+        let (common, reused, pch) = (common.clone(), reused.clone(), pch.clone());
         hs.push(std::thread::spawn(move || loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -720,21 +774,42 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
             let (name, c_file, code) = &jobs[i];
             let stem = format!("{}{}", lang.file_prefix(), c_file.trim_end_matches(".c"));
             let cpath = src.join(format!("{}.{}", stem, lang.ext()));
-            let _ = fs::write(&cpath, code);
-            let out = crate::plat::cmd(&cc)
-                // Ghidra's C converts freely between integers and pointers: allowed, as C was before GCC 14
-                .args(lang.lenient(&cc))
-                .args(["-O0", "-c", "-I"])
-                .arg(&inc)
-                .arg(&cpath)
-                .arg("-o")
-                .arg(obj.join(format!("{}.o", stem)))
-                .output();
-            let err = match out {
-                Ok(o) if o.status.success() => None,
-                Ok(o) => Some(String::from_utf8_lossy(&o.stderr).to_string()),
-                Err(e) => Some(e.to_string()),
+            let object = obj.join(format!("{stem}.o"));
+            let stamp = obj.join(format!("{stem}.key"));
+            let mut key = common.clone();
+            code.hash(&mut key);
+            let signature = |bytes: &[u8]| {
+                let mut hash = key.clone();
+                bytes.hash(&mut hash);
+                hash.finish().to_string()
             };
+            let err = (|| -> Result<(), String> {
+                fs::write(&cpath, code).map_err(|e| e.to_string())?;
+                let cacheable = !code.lines().any(|l| {
+                    let line = l.trim_start();
+                    line.starts_with('#') && line.contains("include") && line != "#include \"game.h\""
+                }) && !["__DATE__", "__TIME__", "__TIMESTAMP__"].iter().any(|m| code.contains(m));
+                if cacheable {
+                    if let (Ok(old), Ok(bytes)) = (fs::read_to_string(&stamp), fs::read(&object)) {
+                        if !bytes.is_empty() && old == signature(&bytes) {
+                            reused.fetch_add(1, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&stamp);
+                let _ = fs::remove_file(&object);
+                let mut cmd = crate::plat::cmd(&cc);
+                if use_pch { cmd.arg("-I").arg(&pch); }
+                let out = cmd.args(lang.lenient(&cc)).args(["-O0", "-c", "-I"])
+                    .arg(&inc).arg(&cpath).arg("-o").arg(&object).output().map_err(|e| e.to_string())?;
+                if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).into_owned()); }
+                if cacheable {
+                    let bytes = fs::read(&object).map_err(|e| e.to_string())?;
+                    let _ = fs::write(stamp, signature(&bytes));
+                }
+                Ok(())
+            })().err();
             if let Some(e) = err {
                 let _ = fs::write(errs.join(format!("{}.txt", name)), &e);
                 let first = e.lines().find(|l| l.contains("error")).unwrap_or("").to_string();
@@ -748,7 +823,7 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
         }));
     }
     for h in hs {
-        let _ = h.join();
+        h.join().map_err(|_| "A compiler worker stopped unexpectedly")?;
     }
     if cancel.load(Ordering::Relaxed) {
         return Err("Build cancelled".into());
@@ -759,23 +834,39 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
 
     // the functions that compiled, as one library
     let lib = build.join("libgame.a");
-    let _ = fs::remove_file(&lib);
-    let objs: Vec<PathBuf> = fs::read_dir(&obj).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let reused = reused.load(Ordering::Relaxed);
+    log(format!("Reused {reused} unchanged functions. Compiled {} this run.", total - reused));
+    let bad: HashSet<_> = failed.iter().map(|f| &f.c_file).collect();
+    let objs: Vec<_> = jobs.iter().filter(|(_, file, _)| !bad.contains(file))
+        .map(|(_, file, _)| obj.join(format!("{}{}.o", lang.file_prefix(), file.trim_end_matches(".c")))).collect();
     if !objs.is_empty() {
-        let mut ar = crate::plat::cmd("ar");
-        ar.arg("rcs").arg(&lib);
-        for chunk in objs.chunks(2000) {
-            let mut c = crate::plat::cmd("ar");
-            c.arg("rcs").arg(&lib).args(chunk);
-            if let Err(e) = c.output() {
-                log(format!("ar: {}", e));
-                break;
-            }
+        let tmp = build.join("libgame.new.a");
+        if tmp.exists() { fs::remove_file(&tmp).map_err(|e| e.to_string())?; }
+        // One archive pass, even for games with tens of thousands of functions.
+        // GNU ar and llvm-ar accept quoted names in a response file.
+        let list = build.join("objects.rsp");
+        let mut names = String::new();
+        for path in &objs {
+            let name = path.to_str().ok_or("Object path is not UTF-8")?;
+            names.push('"');
+            names.push_str(&name.replace('\\', "\\\\").replace('"', "\\\""));
+            names.push_str("\"\n");
         }
-        let _ = ar;
-    }
+        fs::write(&list, names).map_err(|e| e.to_string())?;
+        log(format!("Creating libgame.a with {ok} functions…"));
+        let archiver = if crate::plat::cmd("llvm-ar").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            "llvm-ar"
+        } else { "ar" };
+        let result = crate::plat::cmd(archiver).arg("qcs").arg(&tmp).arg(format!("@{}", list.display()))
+            .output().map_err(|e| format!("Could not start ar ({e})"))?;
+        if !result.status.success() {
+            return Err(format!("Library creation failed. {}", String::from_utf8_lossy(&result.stderr)));
+        }
+        fs::rename(tmp, &lib).map_err(|e| e.to_string())?;
+    } else if lib.exists() { fs::remove_file(&lib).map_err(|e| e.to_string())?; }
     let report = BuildReport {
         compiler: cc,
+        reused,
         total,
         ok,
         failed,
@@ -796,6 +887,7 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
         report.compiler,
         if report.library.is_empty() { "none" } else { &report.library }
     );
+    txt.push_str(&format!("Reused {} unchanged objects.\n", report.reused));
     for f in &report.failed {
         txt.push_str(&format!("FAIL {}: {}\n", f.name, f.error));
     }
@@ -812,6 +904,25 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
              Built as 32-bit x86 (-m32). It compiles on a PC but is not a working game: the code still calls the\n\
              Xbox kernel and talks to Xbox hardware. report.txt lists the functions that do not compile yet.\n");
     }
-    let _ = fs::write(build.join("report.json"), serde_json::to_string_pretty(&report).unwrap_or_default());
+    fs::write(build.join("report.json"), serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     Ok(Built::All(report))
+}
+
+/// Check a draft against the same declarations and flags as a full C build.
+/// Never write into the library's object directory.
+pub fn preview_c(dir: &Path, draft: &str, work: &Path) -> Result<PathBuf, String> {
+    let inc = dir.join("build/include");
+    let cached = inc.join("declared.txt");
+    let hint = "Run Rebuild C on the Game page first to prepare this project's headers.";
+    match (modified(&cached), modified(&dir.join("export/functions.json"))) {
+        (Some(a), Some(b)) if a >= b && inc.join("game.h").is_file() => {}
+        _ => return Err(hint.into()),
+    }
+    let declared = fs::read_to_string(cached).map_err(|e| e.to_string())?
+        .lines().map(str::to_owned).collect();
+    let code = source_for(Lang::C, "", draft, &declared);
+    let cc = Lang::C.compiler().ok_or("Install gcc or clang with 32-bit support.")?;
+    let one = compile_one(Lang::C, &cc, &inc, work, "preview.c", code)?;
+    if let Some(e) = one.error { return Err(e.replace(&one.path.display().to_string(), "generated C")); }
+    Ok(work.join("obj/preview.o"))
 }

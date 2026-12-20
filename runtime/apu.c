@@ -505,11 +505,12 @@ static u64 mono_ns(void) {
 /* the audio processor's own thread: every millisecond the voices play on, then any trap or
  * notification is handed to the game's interrupt handler */
 void *apu_thread(void *arg) {
+    /* Launch the host player before installing Xbox segment state on this thread. */
+    sound_open();
     (void)arg;
     KThreadInfo *t = calloc(1, sizeof *t);
     thread_setup_current(t, 0, 0);
     for (int i = 0; i < 4096; i++) atten[i] = i >= 0xFFF ? 0 : (float)pow2(-(i / 64.0) / 6.0206);
-    sound_open();
     static i16 frames[2 * 4800];
     u64 start = mono_ns(), made = 0;                  /* frames mixed since the start */
     u32 raised = 0;

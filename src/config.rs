@@ -69,15 +69,16 @@ pub fn detect_ghidra() -> Option<String> {
             c.extend(v);
         }
     }
+    c.extend(crate::plat::ghidra_dirs());
     c.into_iter().find(|p| headless(&p.to_string_lossy()).is_some()).map(|p| p.to_string_lossy().into_owned())
 }
 
 pub fn headless(ghidra_dir: &str) -> Option<PathBuf> {
     if ghidra_dir.is_empty() { return None; }
-    let p = Path::new(ghidra_dir).join("support").join("analyzeHeadless");
+    let p = Path::new(ghidra_dir).join("support").join(crate::plat::HEADLESS);
     p.is_file().then_some(p)
 }
 pub fn ghidra_run(ghidra_dir: &str) -> Option<PathBuf> {
-    let p = Path::new(ghidra_dir).join("ghidraRun");
+    let p = Path::new(ghidra_dir).join(crate::plat::GHIDRA_RUN);
     p.is_file().then_some(p)
 }

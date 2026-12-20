@@ -119,7 +119,7 @@ pub fn source(title_id: u32) -> Option<String> {
 pub fn fetch(title_id: u32, entry: u32) -> Result<usize, String> {
     let k = known(title_id, entry).ok_or("no known map for this executable")?;
     let url = format!("https://raw.githubusercontent.com/{}/HEAD/{}", k.repo, k.path);
-    let out = std::process::Command::new("curl").args(["-sSfL", "--max-time", "30", &url]).output()
+    let out = crate::plat::cmd("curl").args(["-sSfL", "--max-time", "30", &url]).output()
         .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() { return Err(format!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim())); }
     let text = String::from_utf8_lossy(&out.stdout).to_string();

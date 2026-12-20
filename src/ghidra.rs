@@ -8,7 +8,7 @@ use regex::Regex;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ pub fn decompile(game: &Path, project: &Path, s: &Settings, tx: &Sender<Event>, 
     let _ = fs::remove_file(export.join("functions.json"));
 
     stage("Ghidra: importing and analysing (several minutes for a big game)", 0.08);
-    let mut cmd = Command::new(&hl);
+    let mut cmd = crate::plat::cmd(&hl);
     cmd.arg(project.join("ghidra")).arg("game")
         .arg("-import").arg(project.join("game.exe")).arg("-overwrite")
         .arg("-scriptPath").arg(project.join("scripts"))

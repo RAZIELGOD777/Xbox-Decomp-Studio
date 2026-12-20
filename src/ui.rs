@@ -487,7 +487,7 @@ impl App {
                         }
                         let run = config::ghidra_run(&self.s.ghidra_dir);
                         if c[1].add_enabled(run.is_some(), ghost_button("🐉 Ghidra").min_size(Vec2::new(w, 34.0))).on_hover_text("Open the Ghidra window (with this game's project when there is one)").clicked() {
-                            let mut cmd = std::process::Command::new(run.unwrap());
+                            let mut cmd = crate::plat::cmd(run.unwrap());
                             if let Some(p) = &self.project { let gpr = p.dir.join("ghidra").join("game.gpr"); if gpr.is_file() { cmd.arg(gpr); } }
                             let _ = cmd.spawn();
                         }
@@ -678,12 +678,12 @@ impl App {
                                 }
                             }
                             if dir.is_dir() && ui.add(ghost_button("📂  Folder")).clicked() {
-                                let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                                crate::plat::open(&dir);
                             }
                             if dir.join("ghidra").join("game.gpr").is_file() {
                                 if let Some(run) = config::ghidra_run(&self.s.ghidra_dir) {
                                     if ui.add(ghost_button("Open in Ghidra")).clicked() {
-                                        let _ = std::process::Command::new(run).arg(dir.join("ghidra").join("game.gpr")).spawn();
+                                        let _ = crate::plat::cmd(run).arg(dir.join("ghidra").join("game.gpr")).spawn();
                                     }
                                 }
                             }
@@ -915,7 +915,7 @@ impl App {
                 }
                 let all = p.dir.join("export").join("all_decompiled.c");
                 if all.is_file() && ui.add(ghost_button("📄  Open all_decompiled.c").min_size(Vec2::new(w, 34.0))).clicked() {
-                    let _ = std::process::Command::new("xdg-open").arg(&all).spawn();
+                    crate::plat::open(&all);
                 }
                 ui.add_space(12.0);
                 ui.label(bold("Your notes", 16.0).color(TEXT));
@@ -1084,7 +1084,7 @@ impl App {
             }
             let folder = match lang { Lang::C => dir.join("build"), Lang::Cpp => dir.join("export").join("cpp"), Lang::RustC => dir.join("export").join("rust") };
             if folder.is_dir() && ui.add(ghost_button("📂  Open project folder")).clicked() {
-                let _ = std::process::Command::new("xdg-open").arg(&folder).spawn();
+                crate::plat::open(&folder);
             }
             if lang == Lang::RustC && !rust_ok {
                 ui.label(RichText::new("c2rust is not installed: cargo install --git https://github.com/immunant/c2rust c2rust").color(AMBER));
@@ -1276,7 +1276,7 @@ impl App {
 fn theme(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let boldf = ["/usr/share/fonts/noto/NotoSans-Bold.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-                 "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+                 "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", crate::plat::WIN_BOLD]
         .iter().find_map(|p| std::fs::read(p).ok());
     let mut fam: Vec<String> = Vec::new();
     if let Some(d) = boldf {
@@ -1309,6 +1309,7 @@ fn theme(ctx: &egui::Context) {
         w.corner_radius = CornerRadius::same(10);
     }
     v.window_corner_radius = CornerRadius::same(16);
+    ctx.set_theme(egui::Theme::Dark); // not the system's light mode: the design is dark only
     ctx.set_visuals(v);
     ctx.style_mut(|st| {
         use egui::{FontId, TextStyle};
@@ -1445,7 +1446,7 @@ impl App {
                 }
                 if ui.add(ghost_button("Symbols folder")).clicked() {
                     let _ = std::fs::create_dir_all(crate::symbols::dir());
-                    let _ = std::process::Command::new("xdg-open").arg(crate::symbols::dir()).spawn();
+                    crate::plat::open(crate::symbols::dir());
                 }
             });
             for (_, repo, what) in links {
@@ -1636,10 +1637,10 @@ impl App {
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.add(ghost_button("📜  Full log")).clicked() { let _ = std::process::Command::new("xdg-open").arg(&r.log).spawn(); }
+                        if ui.add(ghost_button("📜  Full log")).clicked() { crate::plat::open(&r.log); }
                         if ui.add(ghost_button("📂  Saves")).on_hover_text("The game's hard disk (E:, T:, U:, Z:) on this PC").clicked() {
                             if let Some(d) = r.log.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-                                let _ = std::process::Command::new("xdg-open").arg(d.join("saves").join(format!("{:08X}", g.info.title_id))).spawn();
+                                crate::plat::open(d.join("saves").join(format!("{:08X}", g.info.title_id)));
                             }
                         }
                     });
@@ -1726,7 +1727,7 @@ impl App {
                     if ui.add_enabled(!busy && !self.file_sel.is_empty(), ghost_button("Extract to…")).clicked() {
                         if let Some(d) = rfd::FileDialog::new().pick_folder() { self.start_extract(self.file_sel.iter().cloned().collect(), d); }
                     }
-                    if dest.is_dir() && ui.add(ghost_button("📂  Open")).clicked() { let _ = std::process::Command::new("xdg-open").arg(&dest).spawn(); }
+                    if dest.is_dir() && ui.add(ghost_button("📂  Open")).clicked() { crate::plat::open(&dest); }
                 });
                 if self.extract_rx.is_some() {
                     let (a, b) = self.extract_prog;
@@ -1947,7 +1948,7 @@ impl App {
                 if ui.add(ghost_button("📋  Copy log")).clicked() { ui.ctx().copy_text(self.log.join("\n")); }
                 if let Some(p) = &self.project {
                     let l = p.dir.join("logs");
-                    if l.is_dir() && ui.add(ghost_button("📂  Logs folder")).clicked() { let _ = std::process::Command::new("xdg-open").arg(l).spawn(); }
+                    if l.is_dir() && ui.add(ghost_button("📂  Logs folder")).clicked() { crate::plat::open(l); }
                 }
             });
         });

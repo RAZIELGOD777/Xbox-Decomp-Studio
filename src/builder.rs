@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -78,7 +77,7 @@ impl Lang {
     pub fn file_prefix(self) -> &'static str { if self == Lang::RustC { "fn_" } else { "" } }
     fn compiler(self) -> Option<String> {
         let list: &[&str] = match self { Lang::C => &["gcc", "clang", "cc"], Lang::Cpp => &["g++", "clang++"], Lang::RustC => &["clang"] };
-        list.iter().find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)).map(|c| c.to_string())
+        list.iter().find(|c| crate::plat::cmd(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)).map(|c| c.to_string())
     }
     /// flags that let Ghidra's loose integer/pointer mixing through
     fn lenient(self, cc: &str) -> Vec<&'static str> {
@@ -126,7 +125,7 @@ struct Global {
 
 pub fn find_compiler() -> Option<String> {
     for cc in ["gcc", "clang", "cc"] {
-        if Command::new(cc).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        if crate::plat::cmd(cc).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
             return Some(cc.to_string());
         }
     }
@@ -300,7 +299,7 @@ fn returns_void(text: &str) -> bool {
 fn compiles_once(cc: &str, dir: &Path, header: &str, lang: Lang) -> Result<(), String> {
     let probe = dir.join(format!("probe.{}", lang.ext()));
     fs::write(&probe, format!("#include \"{}\"\nint dummy_probe;\n", header)).map_err(|e| e.to_string())?;
-    let out = Command::new(cc)
+    let out = crate::plat::cmd(cc)
         .args(lang.lenient(cc))
         .args(["-fsyntax-only", "-I"])
         .arg(dir)
@@ -457,7 +456,7 @@ fn compile_one(lang: Lang, cc: &str, inc: &Path, work: &Path, c_file: &str, code
     let stem = format!("{}{}", lang.file_prefix(), c_file.trim_end_matches(".c"));
     let path = src.join(format!("{}.{}", stem, lang.ext()));
     fs::write(&path, &code).map_err(|e| e.to_string())?;
-    let out = Command::new(cc).args(lang.lenient(cc)).args(["-O0", "-c", "-I"]).arg(inc).arg(&path)
+    let out = crate::plat::cmd(cc).args(lang.lenient(cc)).args(["-O0", "-c", "-I"]).arg(inc).arg(&path)
         .arg("-o").arg(obj.join(format!("{}.o", stem))).output().map_err(|e| e.to_string())?;
     let error = if out.status.success() { None } else { Some(String::from_utf8_lossy(&out.stderr).into_owned()) };
     Ok(OneFunction { code, path, error })
@@ -722,7 +721,7 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
             let stem = format!("{}{}", lang.file_prefix(), c_file.trim_end_matches(".c"));
             let cpath = src.join(format!("{}.{}", stem, lang.ext()));
             let _ = fs::write(&cpath, code);
-            let out = Command::new(&cc)
+            let out = crate::plat::cmd(&cc)
                 // Ghidra's C converts freely between integers and pointers: allowed, as C was before GCC 14
                 .args(lang.lenient(&cc))
                 .args(["-O0", "-c", "-I"])
@@ -763,10 +762,10 @@ fn build_inner(project_dir: &Path, lang: Lang, tx: &Sender<BuildEvent>, cancel: 
     let _ = fs::remove_file(&lib);
     let objs: Vec<PathBuf> = fs::read_dir(&obj).into_iter().flatten().flatten().map(|e| e.path()).collect();
     if !objs.is_empty() {
-        let mut ar = Command::new("ar");
+        let mut ar = crate::plat::cmd("ar");
         ar.arg("rcs").arg(&lib);
         for chunk in objs.chunks(2000) {
-            let mut c = Command::new("ar");
+            let mut c = crate::plat::cmd("ar");
             c.arg("rcs").arg(&lib).args(chunk);
             if let Err(e) = c.output() {
                 log(format!("ar: {}", e));

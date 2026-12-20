@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+mod plat;
 mod builder;
 mod config;
 mod ghidra;
@@ -22,6 +24,7 @@ fn arg_after(args: &[String], flag: &str) -> Option<(usize, PathBuf)> {
 }
 
 fn main() -> eframe::Result<()> {
+    plat::attach_console();
     let args: Vec<String> = std::env::args().collect();
     // --info <game>: what the studio reads from a game (folder, .iso or .xbe)
     if let Some((_, g)) = arg_after(&args, "--info") {

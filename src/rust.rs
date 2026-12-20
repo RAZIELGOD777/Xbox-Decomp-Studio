@@ -4,7 +4,6 @@
 use crate::builder::{self, BuildEvent, Lang};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -43,7 +42,7 @@ fn commands(cc_dir: &Path, root: &Path, inc: &Path, files: &[PathBuf]) -> Result
 
 fn transpile(tool: &Path, cc: &Path, out: &Path) -> std::process::Output {
     let _ = fs::remove_dir_all(out);
-    Command::new(tool).arg("transpile").arg(cc).arg("--emit-build-files").arg("-o").arg(out)
+    crate::plat::cmd(tool).arg("transpile").arg(cc).arg("--emit-build-files").arg("-o").arg(out)
         .output().unwrap_or_else(|e| std::process::Output { status: std::process::ExitStatus::default(), stdout: vec![], stderr: e.to_string().into_bytes() })
 }
 
@@ -163,7 +162,7 @@ pub fn to_rust(project_dir: &Path, tx: &Sender<BuildEvent>, cancel: Arc<AtomicBo
         for round in 0..6 {
             if cancel.load(Ordering::Relaxed) { break; }
             log(format!("cargo check{} …", if round > 0 { " again" } else { "" }));
-            let o = Command::new(&cargo).args(["check", "--offline", "--message-format=short"]).current_dir(&out)
+            let o = crate::plat::cmd(&cargo).args(["check", "--offline", "--message-format=short"]).current_dir(&out)
                 .env("RUSTFLAGS", "-A warnings").output();
             let Ok(o) = o else { break };
             let err = String::from_utf8_lossy(&o.stderr).into_owned();

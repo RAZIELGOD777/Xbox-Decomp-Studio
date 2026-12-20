@@ -5,7 +5,7 @@
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,13 +109,16 @@ fn fnv(parts: &[(&str, &str)]) -> u64 {
 
 /// the runtime program, built from the sources inside the studio the first time (and after updates)
 pub fn runtime_binary(log: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
+    if cfg!(windows) {
+        return Err("Play works only in the Linux version of the studio for now: the runtime uses Linux's own system calls. Decompiling works on Windows too.".into());
+    }
     let dir = data_dir().join("runtime").join(format!("{:016x}", fnv(SOURCES) ^ fnv(&[("flags", &CFLAGS.join(" "))])));
     let bin = dir.join("xbox-runtime");
     if bin.exists() { return Ok(bin); }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     for (n, s) in SOURCES { std::fs::write(dir.join(n), s).map_err(|e| e.to_string())?; }
     log("Building the Xbox runtime (once)…".into());
-    let out = Command::new("gcc")
+    let out = crate::plat::cmd("gcc")
         .current_dir(&dir)
         .args(CFLAGS)
         .args(["main.c", "kernel.c", "disc.c", "gpu.c", "crypto.c", "apu.c", "nv2a.c", "usb.c", "patches.c", "-lm", "-o", "xbox-runtime.new"])
@@ -204,11 +207,9 @@ impl Joystick {
     fn new() -> Self { Joystick { f: None, buttons: [false; 16], axes: [0; 8], tried: std::time::Instant::now() - Duration::from_secs(10) } }
     fn poll(&mut self) -> Option<Pad> {
         use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
         if self.f.is_none() && self.tried.elapsed() > Duration::from_secs(2) {
             self.tried = std::time::Instant::now();
-            self.f = (0..4).find_map(|i| std::fs::OpenOptions::new().read(true).custom_flags(0o4000 /* O_NONBLOCK */)
-                .open(format!("/dev/input/js{i}")).ok());
+            self.f = (0..4).find_map(|i| open_joystick(i));
             self.axes = [0; 8];
             self.axes[2] = -32767; self.axes[5] = -32767;   // triggers rest at -32767 until they move
         }
@@ -240,6 +241,14 @@ impl Joystick {
     }
 }
 
+#[cfg(unix)]
+fn open_joystick(i: usize) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(0o4000 /* O_NONBLOCK */).open(format!("/dev/input/js{i}")).ok()
+}
+#[cfg(not(unix))]
+fn open_joystick(_: usize) -> Option<std::fs::File> { None }
+
 /// Where the studio puts the gamepad for the runtime: "XRIN", a sequence number, then the Pad.
 pub fn input_path(title_id: u32) -> PathBuf {
     data_dir().join("play").join(format!("{title_id:08X}")).join("input.bin")
@@ -247,11 +256,10 @@ pub fn input_path(title_id: u32) -> PathBuf {
 
 /// Keep the input file up to date from `keys` (the game window's keyboard) and a joystick, until `stop`.
 fn feed_input(path: PathBuf, keys: Arc<std::sync::Mutex<Pad>>, stop: Arc<AtomicBool>) {
-    use std::os::unix::fs::FileExt;
     let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path) else { return };
     let mut hd = [0u8; 32];
     hd[..4].copy_from_slice(b"XRIN");
-    let _ = f.write_all_at(&hd, 0);
+    let _ = crate::plat::write_all_at(&f, &hd, 0);
     let mut js = Joystick::new();
     let (mut last, mut seq) = ([0u8; 18], 0u32);
     while !stop.load(Ordering::Relaxed) {
@@ -263,8 +271,8 @@ fn feed_input(path: PathBuf, keys: Arc<std::sync::Mutex<Pad>>, stop: Arc<AtomicB
         }
         if p != last {
             seq += 1;
-            let _ = f.write_all_at(&p, 8);
-            let _ = f.write_all_at(&seq.to_le_bytes(), 4);
+            let _ = crate::plat::write_all_at(&f, &p, 8);
+            let _ = crate::plat::write_all_at(&f, &seq.to_le_bytes(), 4);
             last = p;
         }
         std::thread::sleep(Duration::from_millis(4));
@@ -293,7 +301,7 @@ pub fn play(game: &Path, xbe: &[u8], title_id: u32, seconds: u32, project: Optio
     let _ = std::fs::remove_file(&report);
     let _ = std::fs::remove_file(&framef);
     log(format!("Playing on the native runtime for {seconds} s…"));
-    let mut child = Command::new(&bin)
+    let mut child = crate::plat::cmd(&bin)
         .arg("--xbe").arg(&xbe_path)
         .arg("--game").arg(game)
         .arg("--seconds").arg(seconds.to_string())

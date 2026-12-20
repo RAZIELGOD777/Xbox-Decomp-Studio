@@ -44,6 +44,18 @@ It is written in Rust with egui.
   (Arch: `lib32-glibc lib32-gcc-libs`; Debian/Ubuntu: `gcc-multilib`; Fedora: `glibc-devel.i686 libgcc.i686`)
 - For Rust: clang, c2rust (`cargo install --git https://github.com/immunant/c2rust c2rust`) and Rust stable
 
+## Windows
+
+Download `Xbox-Decomp-Studio-Windows.zip` from [Releases](../../releases), unzip it and run `Xbox Studio.exe`.
+You also need [Ghidra](https://github.com/NationalSecurityAgency/ghidra/releases) and a [JDK 25 or newer](https://adoptium.net) (tick "Set JAVA_HOME" in its installer). Unpack Ghidra to `C:\` or your Downloads or Documents folder and the studio finds it.
+
+- **Works on Windows:** the library, decompiling with Ghidra, the code, disc files, hex and strings pages. The Build page needs compilers (see above).
+- **Linux only for now:** **Play**: the runtime uses Linux's own system calls.
+
+The Windows version was tested with Wine, not yet on a real Windows PC. Please report problems under Issues.
+
+On Linux: download `Xbox-Decomp-Studio-x86_64.AppImage`, make it executable and run it.
+
 ## Command line
 
 ```
